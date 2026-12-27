@@ -6,7 +6,7 @@ use eframe::egui::{self, Align, Align2, Color32, FontId, Layout, Rect, RichText,
 use egui_extras::{Column, TableBuilder};
 
 use crate::audio;
-use crate::auto::{Show, CONTINENTS, WANTS};
+use crate::auto::{Show, CONTINENTS, WANTS, WANT_POTA};
 use crate::band::Proto;
 use crate::config::Config;
 use crate::log::{self, Entry};
@@ -854,6 +854,11 @@ impl App {
             });
             ui.weak("Your transmissions, your QSO and anyone calling you always show.");
         });
+        // Outside the fold, so that it can be seen with the boxes put away.
+        if self.draft.show.wants & WANT_POTA != 0 {
+            let status = self.station.view.lock().unwrap().pota_status.clone();
+            ui.weak(if status.is_empty() { "Fetching POTA Spots..." } else { &status });
+        }
     }
 
     fn decode_list(&mut self, ui: &mut egui::Ui) {

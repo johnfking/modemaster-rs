@@ -115,6 +115,8 @@ pub struct View {
     pub can_log: bool,
     /// What the last PSK Reporter query found.
     pub spot_status: String,
+    /// How the last fetch of park spots went.
+    pub pota_status: String,
     /// Highest power and SWR of the present or last transmission.
     pub power: Option<f32>,
     pub swr: Option<f32>,
@@ -745,7 +747,7 @@ impl Station {
                 }
                 Err(e) => format!("POTA spots failed: {e}"),
             };
-            self.view.lock().unwrap().spot_status = status;
+            self.view.lock().unwrap().pota_status = status;
         }
         if self.config.show.wants & WANT_POTA != 0 && Instant::now() >= self.pota_due {
             self.pota_due = Instant::now() + pota::EVERY;
