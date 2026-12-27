@@ -21,6 +21,8 @@ pub struct Waterfall {
     pixels: Vec<Color32>,
     /// Smoothed noise floor, dB; the colour scale follows it.
     floor: Option<f32>,
+    /// Labelled lines, each with the number of rows written since it was made.
+    marks: Vec<(usize, String)>,
     pub dirty: bool,
 }
 
@@ -52,6 +54,7 @@ impl Waterfall {
             buf: Vec::new(),
             pixels: vec![colour(0.0); BINS * ROWS],
             floor: None,
+            marks: Vec::new(),
             dirty: true,
         }
     }
@@ -68,6 +71,8 @@ impl Waterfall {
             self.floor = Some(floor);
             // Scroll down one row and write the new one at the top.
             self.pixels.copy_within(0..BINS * (ROWS - 1), BINS);
+            self.marks.iter_mut().for_each(|m| m.0 += 1);
+            self.marks.retain(|m| m.0 < ROWS);
             for (pixel, db) in self.pixels.iter_mut().zip(db) {
                 *pixel = colour((db - floor + 4.0) / 40.0);
             }
@@ -76,7 +81,35 @@ impl Waterfall {
         }
     }
 
+    /// Draw a line here: what is above it arrives from now on.
+    pub fn mark(&mut self, label: String) {
+        // With no audio in between, only the latest change is worth showing.
+        self.marks.retain(|m| m.0 > 0);
+        self.marks.push((0, label));
+    }
+
+    /// Each mark's distance down the picture, 0 to 1, and its label.
+    pub fn marks(&self) -> impl Iterator<Item = (f32, &str)> {
+        self.marks.iter().map(|(row, label)| (*row as f32 / ROWS as f32, label.as_str()))
+    }
+
     pub fn image(&self) -> ColorImage {
         ColorImage { size: [BINS, ROWS], pixels: self.pixels.clone() }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn marks_scroll_down_and_off() {
+        let mut w = Waterfall::new();
+        w.mark("20m".into());
+        w.mark("40m".into());
+        w.feed(&vec![0; FFT_N + HOP * 9]);
+        assert_eq!(w.marks().collect::<Vec<_>>(), [(10.0 / ROWS as f32, "40m")]);
+        w.feed(&vec![0; HOP * ROWS]);
+        assert_eq!(w.marks().count(), 0);
     }
 }

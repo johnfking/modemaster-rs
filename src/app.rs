@@ -316,6 +316,15 @@ impl App {
             let at = x(hz as f32);
             painter.text(egui::pos2(at, area.top()), Align2::CENTER_TOP, hz.to_string(), FontId::monospace(10.0), Color32::GRAY);
         }
+        // Where the frequency changed.
+        for (down, label) in self.station.waterfall.lock().unwrap().marks() {
+            let y = picture.top() + down * picture.height();
+            painter.line_segment([egui::pos2(picture.left(), y), egui::pos2(picture.right(), y)], Stroke::new(2.0_f32, Color32::from_rgb(250, 215, 80)));
+            let text = painter.layout_no_wrap(label.to_string(), FontId::monospace(12.0), Color32::BLACK);
+            let at = egui::pos2(picture.left() + 4.0, y.min(picture.bottom() - text.size().y));
+            painter.rect_filled(Rect::from_min_size(at, text.size()).expand(2.0), 2.0, Color32::from_rgb(250, 215, 80));
+            painter.galley(at, text, Color32::BLACK);
+        }
         // Where we would transmit.
         let tx = x(if self.draft.auto_tx { self.station.view.lock().unwrap().tx_hz } else { self.draft.tx_hz });
         painter.line_segment([egui::pos2(tx, picture.top()), egui::pos2(tx, picture.bottom())], Stroke::new(1.0_f32, Color32::RED));

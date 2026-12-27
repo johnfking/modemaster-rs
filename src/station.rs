@@ -250,6 +250,8 @@ struct Station {
     band: Option<&'static str>,
     /// A band change waiting for the transmitter to unkey.
     tune_to: Option<(&'static str, f64)>,
+    /// The dial frequency the waterfall was last marked for.
+    marked_mhz: Option<f64>,
     /// The transmit tone in use.
     tx_hz: f32,
     /// What was last on the air in even and odd periods.
@@ -300,6 +302,7 @@ impl Station {
             retuned: None,
             band: None,
             tune_to: None,
+            marked_mhz: None,
             tx_hz,
             occupied: [None, None],
             logged: 0,
@@ -637,6 +640,19 @@ impl Station {
         self.occupied = [None, None];
     }
 
+    /// Show on the waterfall where the frequency changed, however it was changed.
+    fn mark_waterfall(&mut self) {
+        let Some(mhz) = self.mhz() else { return };
+        // Small steps of the dial are not worth a line.
+        if self.marked_mhz.is_some_and(|old| (old - mhz).abs() < 0.003) {
+            return;
+        }
+        if self.marked_mhz.replace(mhz).is_some() {
+            let band = band_for(mhz).unwrap_or("");
+            self.waterfall.lock().unwrap().mark(format!("{band}  {mhz:.4} MHz").trim().to_string());
+        }
+    }
+
     /// On the old mode's usual frequency, move to the new mode's on the same band.
     fn follow_mode(&mut self, old: Proto) {
         let Some(now) = self.mhz() else { return };
@@ -812,6 +828,7 @@ impl Station {
             }
         }
         self.watch_band();
+        self.mark_waterfall();
         let watchdog = Duration::from_secs(u64::from(self.config.watchdog_min) * 60);
         if self.qso.is_some() || self.auto.on() {
             if self.touched.elapsed() > watchdog {
@@ -1032,10 +1049,14 @@ mod tests {
                 std::thread::sleep(Duration::from_millis(10));
             }
         };
+        station.tick();
         station.command(Command::Auto { cq: true, call: false });
         station.command(Command::Band("40m"));
         assert!(!station.auto.cq && station.qso.is_none(), "changing band stops transmitting");
         settle(&mut station, 7.0475);
+        station.tick();
+        let labels: Vec<String> = station.waterfall.lock().unwrap().marks().map(|m| m.1.to_string()).collect();
+        assert_eq!(labels, ["40m  7.0475 MHz"]);
         let mut config = station.config.clone();
         config.proto = Proto::Ft8;
         station.command(Command::Configure(config));
