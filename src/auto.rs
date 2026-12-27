@@ -23,6 +23,8 @@ pub struct Tags {
     pub worked: bool,
     /// Has heard us on this band and mode lately.
     pub heard_me: bool,
+    /// On the watch list.
+    pub watched: bool,
     /// Never worked on any band.
     pub new_call: bool,
     pub new_entity: bool,

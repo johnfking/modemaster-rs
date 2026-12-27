@@ -215,6 +215,7 @@ impl Logbook {
         Tags {
             worked: self.worked(call, band),
             heard_me: false,
+            watched: false,
             new_call: !self.worked(call, None),
             new_entity: entity.is_some_and(|e| !on(&self.entities, &e.name, None)),
             new_entity_band: entity.is_some_and(|e| !on(&self.entities, &e.name, band)),

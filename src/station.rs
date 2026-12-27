@@ -1,7 +1,7 @@
 //! The running station, on its own thread so that timing does not depend on the
 //! window being redrawn. The window sends [`Command`]s and reads the [`View`].
 
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
 use std::path::PathBuf;
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, Mutex};
@@ -25,9 +25,12 @@ use crate::spot;
 use crate::spots::{self, Heard, Report};
 use crate::tx::{self, Burst, Card, Transmitter};
 use crate::udp::{self, Udp};
+use crate::watch::States;
 use crate::waterfall::Waterfall;
 use crate::{clock, log};
 
+/// A watched station is not announced again for this long.
+const ALERT_AGAIN: Duration = Duration::from_secs(600);
 const NTP_SERVER: &str = "pool.ntp.org";
 const NTP_EVERY: Duration = Duration::from_secs(600);
 const MAX_LINES: usize = 2000;
@@ -56,8 +59,22 @@ pub struct Line {
     pub band: Option<&'static str>,
 }
 
+/// A watched station has been heard.
+pub struct Alert {
+    pub line: Line,
+    pub call: String,
+    pub reason: String,
+}
+
 #[derive(Default)]
 pub struct View {
+    /// Contacts logged since the program started: call and band.
+    pub session: Vec<(String, &'static str)>,
+    /// What to say about the latest logging, and whether it worked.
+    pub notice: Option<(bool, String)>,
+    pub alerts: Vec<Alert>,
+    /// State lookups are possible.
+    pub has_states: bool,
     pub lines: VecDeque<Line>,
     pub status: String,
     pub error: Option<String>,
@@ -277,6 +294,10 @@ struct Station {
     /// The contact last ended, and its parity, so that it can be resumed.
     last: Option<(Qso, u64)>,
     heard: Heard,
+    states: Option<States>,
+    /// Grids seen, for messages that carry none.
+    grids: HashMap<String, String>,
+    alerted: HashMap<(String, &'static str), Instant>,
     /// When to ask PSK Reporter next.
     query_due: Instant,
     spot_tx: Sender<(&'static str, Result<Vec<Report>, String>)>,
@@ -310,6 +331,7 @@ impl Station {
         let transmitter = Self::transmitter(&radio, &config);
         let cty = config.cty.as_deref().and_then(Cty::load).map(Arc::new);
         view.lock().unwrap().has_cty = cty.is_some();
+        view.lock().unwrap().has_states = config.states_db.is_some();
         let logbook = match Logbook::open(&config.log_path, config.wsjtx_log.as_deref(), cty) {
             Ok(l) => Some(l),
             Err(e) => {
@@ -318,6 +340,7 @@ impl Station {
             }
         };
         let proto = config.proto;
+        let states = config.states_db.as_deref().and_then(States::open);
         let (spot_tx, spot_rx) = mpsc::channel();
         let tx_hz = config.tx_hz;
         let mut station = Self {
@@ -341,6 +364,9 @@ impl Station {
             keyed_since: None,
             last: None,
             heard: Heard::default(),
+            states,
+            grids: HashMap::new(),
+            alerted: HashMap::new(),
             query_due: Instant::now() + Duration::from_secs(10),
             spot_tx,
             spot_rx,
@@ -881,14 +907,37 @@ impl Station {
             my_call: &self.config.my_call,
             my_grid: &self.config.my_grid,
         };
-        let status = match self.logbook.as_mut().map(|l| l.add(&contact)) {
+        let added = self.logbook.as_mut().map(|l| l.add(&contact));
+        let saved = matches!(added, Some(Ok(())));
+        let band = band_for(contact.mhz).unwrap_or("");
+        let mut notice = format!(
+            "{} {} On {band} {}\nSent {}  Received {}  Grid {}",
+            if saved { "Logged" } else { "NOT LOGGED:" },
+            partner.call,
+            self.config.proto.label(),
+            partner.sent.map(seq::report).unwrap_or_else(|| "-".into()),
+            partner.received.map(seq::report).unwrap_or_else(|| "-".into()),
+            if partner.grid.is_empty() { "-" } else { &partner.grid },
+        );
+        if self.udp.is_some() {
+            notice += &format!("\nSent To GridTracker2 At {}", self.config.udp_server);
+        }
+        let status = match added {
             Some(Ok(())) => format!("Logged {}", partner.call),
             // Put the record where the operator can still copy it.
             Some(Err(e)) => format!("NOT LOGGED ({e}): {}", log::record(&contact)),
             None => format!("NOT LOGGED (no log file): {}", log::record(&contact)),
         };
         self.logged += 1;
-        self.view.lock().unwrap().status = status;
+        {
+            let mut view = self.view.lock().unwrap();
+            if saved {
+                view.session.push((partner.call.clone(), band));
+            }
+            view.notice = Some((saved, notice));
+            view.log_version = self.logged;
+            view.status = status;
+        }
         if let Some(udp) = &self.udp {
             udp.logged(&udp::Logged {
                 call: &partner.call,
@@ -923,6 +972,7 @@ impl Station {
                     };
                     line.tags = log.tags(&p.from, grid, band);
                 }
+                self.watch_for(line, &p, band);
                 if let Some(band) = band {
                     let now = start_ms / 1000;
                     // Anyone addressing us has heard us.
@@ -996,6 +1046,31 @@ impl Station {
         self.next_target(&heard);
         if self.qso.as_ref().is_none_or(|q| q.step == Step::Cq && theirs) {
             self.hop();
+        }
+    }
+
+    /// Mark a watched station, and announce it if it has not been lately.
+    fn watch_for(&mut self, line: &mut Line, p: &Parsed, band: Option<&'static str>) {
+        if p.from == self.config.my_call {
+            return;
+        }
+        if let seq::Payload::Grid(grid) = &p.payload {
+            self.grids.insert(p.from.clone(), grid.clone());
+        }
+        let grid = self.grids.get(&p.from);
+        let state = self.states.as_ref().filter(|_| !self.config.watch.states.is_empty()).and_then(|s| s.lookup(&p.from));
+        let reasons = self.config.watch.reasons(&p.from, grid.map(String::as_str), line.tags.entity.as_deref(), state.as_deref());
+        line.tags.watched = !reasons.is_empty();
+        if reasons.is_empty() {
+            return;
+        }
+        let key = (p.from.clone(), band.unwrap_or(""));
+        if self.alerted.get(&key).is_none_or(|at| at.elapsed() >= ALERT_AGAIN) {
+            self.alerted.insert(key, Instant::now());
+            let alert = Alert { line: Line { band, ..line.clone() }, call: p.from.clone(), reason: reasons.join(", ") };
+            let mut view = self.view.lock().unwrap();
+            view.alerts.retain(|a| a.call != alert.call);
+            view.alerts.push(alert);
         }
     }
 
@@ -1166,6 +1241,9 @@ mod tests {
             swr_limit: 2.5,
             styles: Default::default(),
             psk_query: false,
+            cq_only: false,
+            watch: Default::default(),
+            states_db: None,
             freqs: Vec::new(),
         }
     }
@@ -1335,6 +1413,9 @@ mod tests {
         station.command(Command::LogNow);
         let log = std::fs::read_to_string(&station.config.log_path).unwrap();
         assert_eq!(log.matches("<call:5>W9XYZ").count(), 1, "{log}");
+        let view = station.view.lock().unwrap();
+        assert_eq!(view.session, [("W9XYZ".to_string(), "20m")]);
+        assert!(view.notice.as_ref().is_some_and(|(ok, text)| *ok && text.starts_with("Logged W9XYZ On 20m FT4")));
     }
 
     #[test]
@@ -1349,6 +1430,20 @@ mod tests {
         let lines = vec![heard(now, "CQ W9XYZ EM48"), Line { start_ms: now * 7_500, ..weak }];
         station.decoded(Proto::Ft4, now * 7_500, lines, Duration::ZERO);
         assert_eq!(partner(&station).as_deref(), Some("N0AAA"));
+    }
+
+    #[test]
+    fn watched_stations_are_announced_once() {
+        let (mut station, _played, _commands) = station("watch");
+        station.tick();
+        station.config.watch.grids = "EM48".into();
+        station.decoded(Proto::Ft4, 0, vec![heard(0, "CQ W9XYZ EM48"), heard(0, "CQ N0AAA DM79")], Duration::ZERO);
+        station.decoded(Proto::Ft4, 15_000, vec![heard(2, "K2DEF W9XYZ -05")], Duration::ZERO);
+        let view = station.view.lock().unwrap();
+        assert_eq!(view.alerts.len(), 1);
+        assert_eq!((view.alerts[0].call.as_str(), view.alerts[0].reason.as_str()), ("W9XYZ", "Grid EM48"));
+        // The later message has no grid, but it is the same station.
+        assert!(view.lines.back().unwrap().tags.watched);
     }
 
     #[test]

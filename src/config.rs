@@ -6,6 +6,7 @@ use crate::auto::Filter;
 use crate::band::Proto;
 use crate::log::band_for;
 use crate::style::Styles;
+use crate::watch::Watch;
 
 #[derive(Clone, PartialEq)]
 pub struct Config {
@@ -33,9 +34,15 @@ pub struct Config {
     pub swr_guard: bool,
     /// Ask PSK Reporter who has heard us.
     pub psk_query: bool,
+    /// Show only CQs in the activity list, and what concerns us.
+    pub cq_only: bool,
     /// Frequencies the operator added to the usual ones, in MHz.
     pub freqs: Vec<(Proto, f64)>,
     pub swr_limit: f32,
+    /// Stations to announce when heard.
+    pub watch: Watch,
+    /// US states by callsign.
+    pub states_db: Option<PathBuf>,
     /// Colors and tags of the activity list.
     pub styles: Styles,
     /// Speak the WSJT-X UDP protocol to this `host:port`.
@@ -114,8 +121,13 @@ impl Config {
             auto_tx: get("auto_tx", "-", "false") == "true",
             swr_guard: get("swr_guard", "-", "true") == "true",
             psk_query: get("psk_query", "-", "false") == "true",
+            cq_only: get("cq_only", "-", "false") == "true",
             freqs: storage.and_then(|s| s.get_string("freqs")).map(|v| parse_freqs(&v)).unwrap_or_default(),
             swr_limit: number("swr_limit", 2.5),
+            watch: Watch::load(|key| storage.and_then(|s| s.get_string(key))),
+            states_db: [wsjtx.join("USState.db"), r"D:\WSJT\wsjtz\share\wsjtx\USState.db".into(), r"C:\WSJT\wsjtx\share\wsjtx\USState.db".into()]
+                .into_iter()
+                .find(|p| p.exists()),
             styles: Styles::load(|key| storage.and_then(|s| s.get_string(key))),
             udp_on: get("udp_on", "-", "true") == "true",
             udp_server: storage.and_then(|s| s.get_string("udp_server")).unwrap_or_else(|| {
@@ -145,9 +157,11 @@ impl Config {
         storage.set_string("auto_tx", self.auto_tx.to_string());
         storage.set_string("swr_guard", self.swr_guard.to_string());
         storage.set_string("psk_query", self.psk_query.to_string());
+        storage.set_string("cq_only", self.cq_only.to_string());
         let freqs: Vec<String> = self.freqs.iter().map(|(p, mhz)| format!("{}:{mhz:.6}", p.label())).collect();
         storage.set_string("freqs", freqs.join(" "));
         storage.set_string("swr_limit", self.swr_limit.to_string());
+        self.watch.save(|key, value| storage.set_string(key, value));
         self.styles.save(|key, value| storage.set_string(key, value));
         storage.set_string("udp_on", self.udp_on.to_string());
         storage.set_string("udp_server", self.udp_server.clone());

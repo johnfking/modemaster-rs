@@ -1,6 +1,6 @@
 //! The window. It only shows the station's state and passes on what the operator does.
 
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use eframe::egui::{self, Align, Align2, Color32, FontId, Layout, Rect, RichText, Sense, Stroke, TextureOptions};
 use egui_extras::{Column, TableBuilder};
@@ -36,6 +36,11 @@ pub struct App {
     /// The log window's contents, and the log version they were read at.
     log: Option<(u64, Vec<Entry>)>,
     search: String,
+    /// The newest line and the filter when the activity list last scrolled.
+    scrolled_to: Option<(u64, usize, bool)>,
+    /// The logging last announced, and the announcement still showing.
+    seen_log: u64,
+    toast: Option<(Instant, bool, String)>,
 }
 
 impl App {
@@ -55,6 +60,9 @@ impl App {
             new_mhz: String::new(),
             log: None,
             search: String::new(),
+            scrolled_to: None,
+            seen_log: 0,
+            toast: None,
         }
     }
 
@@ -150,6 +158,7 @@ impl App {
             ui.toggle_value(&mut self.show_filters, "Settings");
             ui.toggle_value(&mut self.show_log, "Log");
             ui.toggle_value(&mut self.show_colors, "Colors");
+            ui.checkbox(&mut draft.cq_only, "Show CQ Only").on_hover_text("Your calls, your QSO and anyone calling you still show.");
             let mut hopping = view.hop_in.is_some();
             if ui.toggle_value(&mut hopping, "Band Hop").changed() {
                 self.station.send(Command::Hop(hopping));
@@ -223,6 +232,7 @@ impl App {
     }
 
     fn filters_window(&mut self, ctx: &egui::Context) {
+        let has_states = self.station.view.lock().unwrap().has_states;
         let (has_cty, udp_error, psk_waiting, spot_status) = {
             let view = self.station.view.lock().unwrap();
             (view.has_cty, view.udp_error.clone(), view.psk_waiting, view.spot_status.clone())
@@ -281,6 +291,24 @@ impl App {
                     }
                 }
             });
+            ui.separator();
+            ui.label(RichText::new("Pop Up When I Hear").strong());
+            egui::Grid::new("watch").num_columns(2).spacing([12.0, 4.0]).show(ui, |ui| {
+                let w = &mut draft.watch;
+                for (label, hint, text) in [
+                    ("Callsigns", "K1ABC, VP8*", &mut w.calls),
+                    ("Grids", "FN42, EM", &mut w.grids),
+                    ("Countries", "Japan, New Zealand", &mut w.countries),
+                    ("US States", "WY, ND", &mut w.states),
+                ] {
+                    ui.label(label);
+                    editing |= ui.add(egui::TextEdit::singleline(text).hint_text(hint).desired_width(220.0)).has_focus();
+                    ui.end_row();
+                }
+            });
+            if !has_states {
+                ui.colored_label(Color32::LIGHT_RED, "USState.db Not Found: No State Matching");
+            }
             ui.separator();
             let f = &mut draft.filter;
             ui.label(RichText::new("Auto Call Answers A CQ Only If").strong());
@@ -360,6 +388,54 @@ impl App {
             }
         });
         self.editing |= editing;
+    }
+
+    /// The logging announcement, upper right, and watched stations below it.
+    fn popups(&mut self, ctx: &egui::Context) {
+        let mut answer = None;
+        {
+            let mut view = self.station.view.lock().unwrap();
+            if view.log_version != self.seen_log {
+                self.seen_log = view.log_version;
+                self.toast = view.notice.clone().map(|(ok, text)| (Instant::now(), ok, text));
+            }
+            self.toast.take_if(|t| t.0.elapsed() > Duration::from_secs(8));
+            let mut top = 10.0;
+            if let Some((_, ok, text)) = &self.toast {
+                let fill = if *ok { Color32::from_rgb(25, 110, 60) } else { Color32::from_rgb(160, 40, 30) };
+                let shown = egui::Area::new(egui::Id::new("toast")).order(egui::Order::Foreground).anchor(Align2::RIGHT_TOP, [-10.0, top]).show(ctx, |ui| {
+                    egui::Frame::none().fill(fill).rounding(6.0).inner_margin(10.0).show(ui, |ui| {
+                        ui.add(egui::Label::new(RichText::new(text).strong().color(Color32::WHITE)).wrap(false));
+                    });
+                });
+                top += shown.response.rect.height() + 8.0;
+            }
+            if !view.alerts.is_empty() {
+                let mut gone = None;
+                egui::Window::new("Station Of Interest").anchor(Align2::RIGHT_TOP, [-10.0, top]).resizable(false).collapsible(false).show(ctx, |ui| {
+                    for (i, alert) in view.alerts.iter().enumerate() {
+                        ui.label(RichText::new(format!("{}  {}", alert.call, alert.reason)).strong());
+                        ui.monospace(format!("{}  {}  {}", hhmmss(alert.line.start_ms / 1000), alert.line.band.unwrap_or(""), alert.line.text));
+                        ui.horizontal(|ui| {
+                            if ui.button("Start Contact").clicked() {
+                                answer = Some(alert.line.clone());
+                                gone = Some(i);
+                            }
+                            if ui.button("Dismiss").clicked() {
+                                gone = Some(i);
+                            }
+                        });
+                    }
+                });
+                if let Some(i) = gone {
+                    view.alerts.remove(i);
+                }
+            }
+        }
+        if let Some(line) = answer {
+            self.selected = Some(line.clone());
+            self.station.send(Command::Answer(line));
+        }
     }
 
     fn colors_window(&mut self, ctx: &egui::Context) {
@@ -458,19 +534,19 @@ impl App {
         }
         let target = partner.is_some() || picked.is_some();
         let line = picked.map(|p| p.0);
-        egui::Grid::new("keys").num_columns(2).spacing([6.0, 4.0]).show(ui, |ui| {
+        egui::Grid::new("keys").num_columns(3).spacing([4.0, 3.0]).show(ui, |ui| {
             for (i, &(key, label, step)) in KEYS.iter().enumerate() {
                 let enabled = target || step == Step::Cq;
-                let button = egui::Button::new(format!("F{}  {label}", i + 1)).min_size(egui::vec2(130.0, 22.0));
+                let button = key_button(format!("F{} {label}", i + 1));
                 let pressed = ui.input(|i| i.key_pressed(key));
                 if ui.add_enabled(enabled, button).clicked() || (enabled && pressed) {
                     self.station.send(Command::Send(step, line.clone()));
                 }
-                if i % 2 == 1 {
+                if i % 3 == 2 {
                     ui.end_row();
                 }
             }
-            let button = egui::Button::new("F7  Log QSO").min_size(egui::vec2(130.0, 22.0));
+            let button = key_button("F7 Log QSO".into());
             let pressed = ui.input(|i| i.key_pressed(egui::Key::F7));
             if ui.add_enabled(can_log, button).clicked() || (can_log && pressed) {
                 self.station.send(Command::LogNow);
@@ -486,6 +562,10 @@ impl App {
             Some(call) => ui.label(RichText::new(format!("Working {call}")).strong()),
             None => ui.label(RichText::new("This Contact").strong()),
         };
+        let tally = ui.label(format!("Worked This Session: {}", view.session.len()));
+        if !view.session.is_empty() {
+            tally.on_hover_text(view.session.iter().map(|(call, band)| format!("{call}  {band}")).collect::<Vec<_>>().join("\n"));
+        }
         ui.separator();
         let mut rows: Vec<_> = view
             .lines
@@ -499,10 +579,19 @@ impl App {
             .collect();
         rows.reverse();
         egui::ScrollArea::vertical().auto_shrink([false, false]).stick_to_bottom(true).show(ui, |ui| {
+            let mut station = None;
             for line in rows {
+                let other = seq::parse(&line.text).and_then(|p| if line.ours { p.to } else { Some(p.from) });
+                if other.is_some() {
+                    if station.is_some() && station != other {
+                        ui.separator();
+                    }
+                    station = other;
+                }
                 let db = if line.ours { " TX".to_string() } else { format!("{:>3.0}", line.snr) };
                 let text = RichText::new(format!("{}  {db}  {}", hhmmss(line.start_ms / 1000), line.text)).monospace();
-                ui.label(if line.ours { text.color(Color32::from_rgb(250, 215, 80)) } else { text });
+                // Theirs in red, ours in yellow.
+                ui.label(text.color(if line.ours { Color32::from_rgb(250, 215, 80) } else { Color32::from_rgb(255, 90, 80) }));
             }
         });
     }
@@ -517,7 +606,8 @@ impl App {
             let view = self.station.view.lock().unwrap();
             (view.log_version, view.log_path.clone())
         };
-        if self.log.as_ref().is_none_or(|(v, _)| *v != version) {
+        // The path is empty until the station has reported it.
+        if !path.as_os_str().is_empty() && self.log.as_ref().is_none_or(|(v, _)| *v != version) {
             let mut entries = log::entries(&path);
             entries.reverse();
             self.log = Some((version, entries));
@@ -537,7 +627,9 @@ impl App {
             let height = ui.text_style_height(&egui::TextStyle::Monospace);
             egui::ScrollArea::vertical().auto_shrink([false, false]).show_rows(ui, height, shown.len(), |ui, rows| {
                 for e in &shown[rows] {
-                    ui.monospace(row([&e.date, &e.time, &e.call, &e.band, &e.mode, &e.grid, &e.sent, &e.received]));
+                    let drawn = ui.monospace(row([&e.date, &e.time, &e.call, &e.band, &e.mode, &e.grid, &e.sent, &e.received]));
+                    let under = drawn.rect.bottom() + ui.spacing().item_spacing.y / 2.0;
+                    ui.painter().hline(ui.max_rect().x_range(), under, Stroke::new(1.0_f32, Color32::from_gray(80)));
                 }
             });
         });
@@ -556,20 +648,32 @@ impl App {
 
         // A break is drawn wherever a new period starts.
         let mut rows: Vec<Row> = Vec::with_capacity(view.lines.len() + 200);
-        let mut period = None;
-        for line in &view.lines {
-            if period.replace(line.start_ms) != Some(line.start_ms) {
-                rows.push(Row::Break(line.start_ms, line.band));
-            }
-            rows.push(Row::Line(line));
+        let cq_only = self.config.cq_only;
+        let listed: Vec<&Line> = view.lines.iter().filter(|l| !cq_only || passes_cq_only(l, me, partner)).collect();
+        for period in listed.chunk_by(|a, b| a.start_ms == b.start_ms) {
+            rows.push(Row::Break(period[0].start_ms, period[0].band));
+            // Callers and the present QSO go just under the divider, where a
+            // long period cannot push them out of sight.
+            let mut period = period.to_vec();
+            period.sort_by_key(|l| !concerns_us(l, me, partner));
+            rows.extend(period.into_iter().map(Row::Line));
         }
 
         let height = ui.text_style_height(&egui::TextStyle::Monospace) + 3.0;
+        // A busy period is taller than the list, so whenever lines arrive it goes
+        // to the newest period's divider. A short one still ends up at the end.
+        // (The table's own stick-to-bottom would override this.)
+        let newest = view.lines.back().map(|l| (l.start_ms, view.lines.len(), cq_only));
+        let jump = (newest != self.scrolled_to).then(|| rows.iter().rposition(|r| matches!(r, Row::Break(..)))).flatten();
+        self.scrolled_to = newest;
         // No gaps, so that a row's color runs right across.
         ui.spacing_mut().item_spacing.x = 0.0;
-        TableBuilder::new(ui)
+        let mut table = TableBuilder::new(ui);
+        if let Some(row) = jump {
+            table = table.scroll_to_row(row, Some(Align::TOP));
+        }
+        table
             .auto_shrink([false, false])
-            .stick_to_bottom(true)
             .sense(Sense::click())
             .column(Column::exact(72.0))
             .column(Column::exact(36.0))
@@ -594,9 +698,9 @@ impl App {
                             for column in 0..HEADINGS.len() {
                                 row.col(|ui| {
                                     let area = ui.max_rect();
-                                    ui.painter().hline(area.x_range(), area.center().y, Stroke::new(1.0_f32, Color32::from_gray(90)));
+                                    ui.painter().rect_filled(area, 0.0, Color32::from_gray(205));
                                     if column == 4 {
-                                        ui.label(RichText::new(format!(" {label} ")).monospace().color(Color32::from_gray(200)).background_color(ui.visuals().panel_fill));
+                                        ui.add(egui::Label::new(RichText::new(format!(" {label}")).monospace().strong().color(Color32::BLACK)).wrap(false));
                                     }
                                 });
                             }
@@ -695,11 +799,26 @@ impl App {
     }
 }
 
+/// Our own transmissions, anyone calling us, and the station being worked.
+fn concerns_us(line: &Line, me: &str, partner: Option<&str>) -> bool {
+    line.ours || seq::parse(&line.text).is_some_and(|p| p.to.as_deref() == Some(me) || partner == Some(p.from.as_str()))
+}
+
+/// What the activity list keeps when showing only CQs. Whoever calls us is
+/// never hidden.
+fn passes_cq_only(line: &Line, me: &str, partner: Option<&str>) -> bool {
+    line.text == "CQ" || line.text.starts_with("CQ ") || concerns_us(line, me, partner)
+}
+
+fn key_button(text: String) -> egui::Button<'static> {
+    egui::Button::new(RichText::new(text).size(11.5)).min_size(egui::vec2(92.0, 18.0))
+}
+
 /// The function keys, in order from F1.
 const KEYS: [(egui::Key, &str, Step); 6] = [
     (egui::Key::F1, "Grid", Step::Tx1),
     (egui::Key::F2, "Report", Step::Tx2),
-    (egui::Key::F3, "Roger + Report", Step::Tx3),
+    (egui::Key::F3, "R+Report", Step::Tx3),
     (egui::Key::F4, "RR73", Step::Tx4),
     (egui::Key::F5, "73", Step::Tx5),
     (egui::Key::F6, "CQ", Step::Cq),
@@ -734,6 +853,9 @@ fn kinds_of(line: &Line, me: &str, partner: Option<&str>) -> Vec<Kind> {
     if tags.heard_me {
         kinds.push(Kind::HeardMe);
     }
+    if tags.watched {
+        kinds.push(Kind::Watched);
+    }
     if tags.worked {
         kinds.push(Kind::Worked);
         return kinds;
@@ -755,6 +877,16 @@ fn kinds_of(line: &Line, me: &str, partner: Option<&str>) -> Vec<Kind> {
 mod tests {
     use super::*;
     use crate::auto::Tags;
+
+    #[test]
+    fn cq_only_never_hides_a_caller() {
+        let line = |text: &str, ours| Line { start_ms: 0, snr: 0.0, dt: 0.0, freq: 0.0, text: text.into(), tags: Default::default(), ours, band: None };
+        let shows = |text| passes_cq_only(&line(text, false), "K1ABC", Some("W9XYZ"));
+        assert!(shows("CQ N0AAA DM79") && shows("CQ DX N0AAA DM79"));
+        assert!(shows("K1ABC N0AAA -05") && shows("K1ABC N0AAA DM79") && shows("N0AAA W9XYZ 73"));
+        assert!(!shows("N0AAA K2DEF -05"));
+        assert!(passes_cq_only(&line("W9XYZ K1ABC FN42", true), "K1ABC", None));
+    }
 
     #[test]
     fn marks_the_rows_of_the_present_qso() {
@@ -783,6 +915,7 @@ impl eframe::App for App {
         if self.config.my_call.is_empty() && self.texture.is_none() {
             self.show_filters = true;
         }
+        self.popups(ctx);
         self.filters_window(ctx);
         self.log_window(ctx);
         self.colors_window(ctx);

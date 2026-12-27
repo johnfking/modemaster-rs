@@ -16,6 +16,7 @@ mod radio;
 mod seq;
 mod tx;
 mod udp;
+mod watch;
 mod audio;
 mod auto;
 mod clock;

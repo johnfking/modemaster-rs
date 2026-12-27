@@ -8,6 +8,7 @@ pub enum Kind {
     MyTx,
     CurrentQso,
     CallingMe,
+    Watched,
     Worked,
     HeardMe,
     NewDxcc,
@@ -17,10 +18,11 @@ pub enum Kind {
     NewCall,
 }
 
-pub const KINDS: [Kind; 10] = [
+pub const KINDS: [Kind; 11] = [
     Kind::MyTx,
     Kind::CurrentQso,
     Kind::CallingMe,
+    Kind::Watched,
     Kind::Worked,
     Kind::HeardMe,
     Kind::NewDxcc,
@@ -37,6 +39,7 @@ impl Kind {
             Kind::CurrentQso => "Current QSO",
             Kind::CallingMe => "Calling Me",
             Kind::Worked => "Worked",
+            Kind::Watched => "Watched",
             Kind::HeardMe => "Hears Me",
             Kind::NewDxcc => "New DXCC",
             Kind::NewBandDxcc => "New Band DXCC",
@@ -71,6 +74,7 @@ impl Default for Styles {
             s(120, 95, 15, false),
             s(0, 110, 125, true),
             s(160, 35, 35, true),
+            s(170, 30, 110, true),
             s(55, 55, 55, true),
             s(20, 120, 80, true),
             s(140, 25, 140, true),
