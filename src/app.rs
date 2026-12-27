@@ -720,7 +720,7 @@ impl App {
             .lines
             .iter()
             .rev()
-            .filter(|l| contact_color(l, me, view.partner.as_deref()).is_some())
+            .filter(|l| contact_color(l, me, view.partner.as_deref(), view.partner_since).is_some())
             .take(30)
             .collect();
         rows.reverse();
@@ -746,7 +746,7 @@ impl App {
                 }
                 let db = if line.ours { " TX".to_string() } else { format!("{:>3.0}", line.snr) };
                 let text = RichText::new(format!("{}  {db}  {}", hhmmss(line.start_ms / 1000), line.text)).monospace();
-                if let Some(color) = contact_color(line, me, view.partner.as_deref()) {
+                if let Some(color) = contact_color(line, me, view.partner.as_deref(), view.partner_since) {
                     let label = egui::Label::new(text.color(color)).selectable(false).sense(egui::Sense::click());
                     let response = ui.add(label);
                     // Answering takes something they sent, so a line of ours
@@ -1062,14 +1062,14 @@ fn call_link(ui: &mut egui::Ui, call: &str) {
 /// How a line looks in the contact pane, if it belongs there: ours in yellow,
 /// what is said to us in red, and whatever else the station we are calling
 /// sends, CQ or a reply to another, in grey.
-fn contact_color(line: &Line, me: &str, partner: Option<&str>) -> Option<Color32> {
+fn contact_color(line: &Line, me: &str, partner: Option<&str>, since: u64) -> Option<Color32> {
     if line.ours {
         return Some(Color32::from_rgb(250, 215, 80));
     }
     let p = seq::parse(&line.text)?;
     if p.to.as_deref() == Some(me) {
         Some(Color32::from_rgb(255, 90, 80))
-    } else if partner == Some(p.from.as_str()) {
+    } else if partner == Some(p.from.as_str()) && line.start_ms >= since {
         Some(Color32::from_gray(140))
     } else {
         None
@@ -1165,11 +1165,13 @@ mod tests {
     #[test]
     fn contact_pane_greys_what_the_partner_says_to_others() {
         let line = |text: &str| Line { start_ms: 0, snr: 0.0, dt: 0.0, freq: 0.0, text: text.into(), tags: Default::default(), ours: false, band: None };
-        let color = |text| contact_color(&line(text), "K1ABC", Some("W9XYZ"));
+        let color = |text| contact_color(&line(text), "K1ABC", Some("W9XYZ"), 0);
         assert_eq!(color("CQ W9XYZ EM48"), Some(Color32::from_gray(140)));
         assert_eq!(color("K1ABC W9XYZ -05"), Some(Color32::from_rgb(255, 90, 80)));
         assert_eq!(color("N0AAA W9XYZ -05"), Some(Color32::from_gray(140)));
         assert_eq!(color("CQ N0AAA DM79"), None);
+        // Nothing they said to others before we started on them.
+        assert_eq!(contact_color(&line("N0AAA W9XYZ -05"), "K1ABC", Some("W9XYZ"), 15_000), None);
     }
 
     #[test]

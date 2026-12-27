@@ -106,6 +106,9 @@ pub struct View {
     pub tx_hz: f32,
     /// Who is being worked.
     pub partner: Option<String>,
+    /// When work on the partner began: what they sent others before this is
+    /// no part of the contact.
+    pub partner_since: u64,
     /// Changes whenever a contact is logged.
     pub log_version: u64,
     /// There is a contact that could still be logged by hand.
@@ -1301,7 +1304,13 @@ impl Station {
         view.watchdog_in = working.then(|| watchdog.saturating_sub(self.progressed.elapsed()).as_secs());
         view.tx_hz = self.tx_hz;
         (view.power, view.swr) = (self.peak_power, self.peak_swr);
-        view.partner = self.qso.as_ref().filter(|q| q.step != Step::Cq).map(|q| q.partner.call.clone());
+        let partner = self.qso.as_ref().filter(|q| q.step != Step::Cq).map(|q| q.partner.call.clone());
+        if partner.is_some() && partner != view.partner {
+            // From the period just heard, which is what set us calling.
+            let period = self.config.proto.period_ms();
+            view.partner_since = (unix_ms() / period - 1) * period;
+        }
+        view.partner = partner;
         view.log_version = self.logged;
         let unlogged = |q: &Qso| q.step != Step::Cq && !q.clone().log_now().is_none();
         view.can_log = match self.qso.as_ref().filter(|q| q.step != Step::Cq) {
