@@ -7,6 +7,7 @@ use crate::band::Proto;
 use crate::log::band_for;
 use crate::style::Styles;
 use crate::watch::Watch;
+use crate::waterfall::Look;
 
 #[derive(Clone, PartialEq)]
 pub struct Config {
@@ -39,6 +40,7 @@ pub struct Config {
     /// Frequencies the operator added to the usual ones, in MHz.
     pub freqs: Vec<(Proto, f64)>,
     pub swr_limit: f32,
+    pub look: Look,
     /// Stations to announce when heard.
     pub watch: Watch,
     /// US states by callsign.
@@ -124,6 +126,7 @@ impl Config {
             cq_only: get("cq_only", "-", "false") == "true",
             freqs: storage.and_then(|s| s.get_string("freqs")).map(|v| parse_freqs(&v)).unwrap_or_default(),
             swr_limit: number("swr_limit", 2.5),
+            look: Look::load(|key| storage.and_then(|s| s.get_string(key))),
             watch: Watch::load(|key| storage.and_then(|s| s.get_string(key))),
             states_db: [wsjtx.join("USState.db"), r"D:\WSJT\wsjtz\share\wsjtx\USState.db".into(), r"C:\WSJT\wsjtx\share\wsjtx\USState.db".into()]
                 .into_iter()
@@ -162,6 +165,7 @@ impl Config {
         storage.set_string("freqs", freqs.join(" "));
         storage.set_string("swr_limit", self.swr_limit.to_string());
         self.watch.save(|key, value| storage.set_string(key, value));
+        self.look.save(|key, value| storage.set_string(key, value));
         self.styles.save(|key, value| storage.set_string(key, value));
         storage.set_string("udp_on", self.udp_on.to_string());
         storage.set_string("udp_server", self.udp_server.clone());

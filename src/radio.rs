@@ -14,6 +14,21 @@ pub struct Slice {
     pub mhz: f64,
     pub mode: String,
     pub tx: bool,
+    /// The receive filter's edges, in Hz from the dial; negative below it.
+    pub filter: (i32, i32),
+}
+
+impl Slice {
+    /// The audio frequencies the receive filter passes.
+    pub fn passband(&self) -> Option<(f32, f32)> {
+        let (lo, hi) = self.filter;
+        if lo == hi {
+            return None;
+        }
+        let (a, b) = (lo.unsigned_abs() as f32, hi.unsigned_abs() as f32);
+        // A filter across the dial (AM) reaches down to zero.
+        Some(if lo < 0 && hi > 0 { (0.0, a.max(b)) } else { (a.min(b), a.max(b)) })
+    }
 }
 
 /// The latest transmit readings, each with when it arrived.
@@ -98,6 +113,12 @@ fn apply_status(state: &mut State, line: &str) {
     }
     if let Some(t) = kv.get("tx") {
         slice.tx = *t == "1";
+    }
+    if let Some(lo) = kv.get("filter_lo").and_then(|v| v.parse().ok()) {
+        slice.filter.0 = lo;
+    }
+    if let Some(hi) = kv.get("filter_hi").and_then(|v| v.parse().ok()) {
+        slice.filter.1 = hi;
     }
 }
 
@@ -388,6 +409,16 @@ pub mod tests {
             std::thread::sleep(Duration::from_millis(10));
         }
         radio.state()
+    }
+
+    #[test]
+    fn reads_the_receive_filter() {
+        let mut state = State::default();
+        apply_status(&mut state, "S1|slice 0 in_use=1 RF_frequency=7.074 mode=DIGU tx=1 filter_lo=80 filter_hi=2920");
+        assert_eq!(state.slices[&0].passband(), Some((80.0, 2920.0)));
+        apply_status(&mut state, "S1|slice 0 filter_lo=-2900 filter_hi=-100");
+        assert_eq!(state.slices[&0].passband(), Some((100.0, 2900.0)));
+        assert_eq!(Slice::default().passband(), None);
     }
 
     #[test]

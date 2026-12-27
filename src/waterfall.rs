@@ -14,33 +14,75 @@ const BINS: usize = (MAX_HZ * FFT_N as f32 / RATE as f32) as usize;
 /// About one minute of history at 5.9 rows a second.
 const ROWS: usize = 352;
 
+type Stops = &'static [(f32, [u8; 3])];
+
+/// Color schemes, each from the quietest level to the loudest.
+pub const PALETTES: [(&str, Stops); 4] = [
+    ("Classic", &[(0.00, [5, 7, 18]), (0.22, [14, 36, 110]), (0.45, [24, 150, 200]), (0.68, [120, 225, 150]), (0.84, [250, 215, 80]), (1.00, [255, 80, 60])]),
+    ("Blue", &[(0.00, [3, 6, 20]), (0.40, [20, 60, 140]), (0.75, [80, 170, 240]), (1.00, [240, 250, 255])]),
+    ("Heat", &[(0.00, [0, 0, 0]), (0.35, [110, 10, 40]), (0.60, [220, 60, 20]), (0.82, [255, 190, 30]), (1.00, [255, 255, 220])]),
+    ("Gray", &[(0.00, [0, 0, 0]), (1.00, [255, 255, 255])]),
+];
+
+/// How the operator wants the waterfall to look.
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub struct Look {
+    /// Index into [`PALETTES`].
+    pub palette: usize,
+    /// Decibels added to every level.
+    pub brightness: f32,
+    /// Decibels from the darkest color to the brightest: less is more contrast.
+    pub range: f32,
+}
+
+impl Default for Look {
+    fn default() -> Self {
+        Self { palette: 0, brightness: 4.0, range: 40.0 }
+    }
+}
+
+impl Look {
+    pub fn load(get: impl Fn(&str) -> Option<String>) -> Self {
+        let d = Self::default();
+        let number = |key, or: f32| get(key).and_then(|v| v.parse::<f32>().ok()).filter(|v| v.is_finite()).unwrap_or(or);
+        Self {
+            palette: get("wf_palette").and_then(|name| PALETTES.iter().position(|p| p.0 == name)).unwrap_or(d.palette),
+            brightness: number("wf_brightness", d.brightness).clamp(-20.0, 30.0),
+            range: number("wf_range", d.range).clamp(10.0, 80.0),
+        }
+    }
+
+    pub fn save(&self, mut set: impl FnMut(&str, String)) {
+        set("wf_palette", PALETTES[self.palette].0.into());
+        set("wf_brightness", self.brightness.to_string());
+        set("wf_range", self.range.to_string());
+    }
+
+    /// The color of a signal this many decibels above the noise floor.
+    fn colour(&self, level: f32) -> Color32 {
+        let stops = PALETTES[self.palette].1;
+        let t = ((level + self.brightness) / self.range).clamp(0.0, 1.0);
+        let i = stops.iter().position(|s| t <= s.0).unwrap_or(stops.len() - 1).max(1);
+        let ((t0, a), (t1, b)) = (stops[i - 1], stops[i]);
+        let f = (t - t0) / (t1 - t0);
+        let mix = |k: usize| (a[k] as f32 + (b[k] as f32 - a[k] as f32) * f) as u8;
+        Color32::from_rgb(mix(0), mix(1), mix(2))
+    }
+}
+
 pub struct Waterfall {
     fft: Arc<dyn Fft<f32>>,
     window: Vec<f32>,
     buf: Vec<f32>,
-    pixels: Vec<Color32>,
+    /// Decibels above the noise floor, newest row first. Colors are applied
+    /// when drawn, so that a change of look covers the history too.
+    levels: Vec<f32>,
+    look: Look,
     /// Smoothed noise floor, dB; the colour scale follows it.
     floor: Option<f32>,
     /// Labelled lines, each with the number of rows written since it was made.
     marks: Vec<(usize, String)>,
     pub dirty: bool,
-}
-
-fn colour(t: f32) -> Color32 {
-    const STOPS: [(f32, [u8; 3]); 6] = [
-        (0.00, [5, 7, 18]),
-        (0.22, [14, 36, 110]),
-        (0.45, [24, 150, 200]),
-        (0.68, [120, 225, 150]),
-        (0.84, [250, 215, 80]),
-        (1.00, [255, 80, 60]),
-    ];
-    let t = t.clamp(0.0, 1.0);
-    let i = STOPS.iter().position(|s| t <= s.0).unwrap_or(5).max(1);
-    let ((t0, a), (t1, b)) = (STOPS[i - 1], STOPS[i]);
-    let f = (t - t0) / (t1 - t0);
-    let mix = |k: usize| (a[k] as f32 + (b[k] as f32 - a[k] as f32) * f) as u8;
-    Color32::from_rgb(mix(0), mix(1), mix(2))
 }
 
 impl Waterfall {
@@ -52,7 +94,8 @@ impl Waterfall {
             fft: FftPlanner::new().plan_fft_forward(FFT_N),
             window,
             buf: Vec::new(),
-            pixels: vec![colour(0.0); BINS * ROWS],
+            levels: vec![f32::MIN; BINS * ROWS],
+            look: Look::default(),
             floor: None,
             marks: Vec::new(),
             dirty: true,
@@ -70,11 +113,11 @@ impl Waterfall {
             let floor = self.floor.map_or(quiet, |f| f + 0.05 * (quiet - f));
             self.floor = Some(floor);
             // Scroll down one row and write the new one at the top.
-            self.pixels.copy_within(0..BINS * (ROWS - 1), BINS);
+            self.levels.copy_within(0..BINS * (ROWS - 1), BINS);
             self.marks.iter_mut().for_each(|m| m.0 += 1);
             self.marks.retain(|m| m.0 < ROWS);
-            for (pixel, db) in self.pixels.iter_mut().zip(db) {
-                *pixel = colour((db - floor + 4.0) / 40.0);
+            for (level, db) in self.levels.iter_mut().zip(db) {
+                *level = db - floor;
             }
             self.buf.drain(..HOP);
             self.dirty = true;
@@ -94,13 +137,34 @@ impl Waterfall {
     }
 
     pub fn image(&self) -> ColorImage {
-        ColorImage { size: [BINS, ROWS], pixels: self.pixels.clone() }
+        ColorImage { size: [BINS, ROWS], pixels: self.levels.iter().map(|&l| self.look.colour(l)).collect() }
+    }
+
+    pub fn set_look(&mut self, look: Look) {
+        if self.look != look {
+            self.look = look;
+            self.dirty = true;
+        }
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_look_recolors_the_history_and_is_saved() {
+        let mut w = Waterfall::new();
+        w.feed(&vec![0; FFT_N]);
+        let before = w.image().pixels[0];
+        let look = Look { palette: 3, brightness: 20.0, range: 30.0 };
+        w.set_look(look);
+        assert_ne!(w.image().pixels[0], before);
+        let mut saved = std::collections::HashMap::new();
+        look.save(|k, v| drop(saved.insert(k.to_string(), v)));
+        assert_eq!(Look::load(|k| saved.get(k).cloned()), look);
+        assert_eq!(Look::load(|_| Some("nonsense".into())), Look::default());
+    }
 
     #[test]
     fn marks_scroll_down_and_off() {

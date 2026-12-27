@@ -1243,6 +1243,7 @@ mod tests {
             psk_query: false,
             cq_only: false,
             watch: Default::default(),
+            look: Default::default(),
             states_db: None,
             freqs: Vec::new(),
         }

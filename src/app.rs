@@ -14,7 +14,7 @@ use crate::slot::hhmmss;
 use crate::seq::Step;
 use crate::station::{self, Command, Handle, Line};
 use crate::style::{Kind, KINDS};
-use crate::waterfall::MAX_HZ;
+use crate::waterfall::{Look, MAX_HZ, PALETTES};
 use crate::{clock, seq};
 
 pub struct App {
@@ -40,6 +40,10 @@ pub struct App {
     scrolled_to: Option<(u64, usize, bool)>,
     /// The logging last announced, and the announcement still showing.
     seen_log: u64,
+    /// Where we are listening for the station of interest, and the decode that
+    /// last moved it there.
+    rx_hz: f32,
+    rx_from: Option<(String, u64)>,
     toast: Option<(Instant, bool, String)>,
 }
 
@@ -62,6 +66,8 @@ impl App {
             search: String::new(),
             scrolled_to: None,
             seen_log: 0,
+            rx_hz: 1500.0,
+            rx_from: None,
             toast: None,
         }
     }
@@ -266,6 +272,27 @@ impl App {
                 ui.end_row();
             });
             ui.separator();
+            ui.label(RichText::new("Waterfall").strong());
+            let look = &mut draft.look;
+            egui::Grid::new("look").num_columns(2).spacing([12.0, 4.0]).show(ui, |ui| {
+                ui.label("Colors");
+                egui::ComboBox::from_id_source("palette").width(120.0).selected_text(PALETTES[look.palette].0).show_ui(ui, |ui| {
+                    for (i, (name, _)) in PALETTES.iter().enumerate() {
+                        ui.selectable_value(&mut look.palette, i, *name);
+                    }
+                });
+                ui.end_row();
+                ui.label("Brightness");
+                ui.add(egui::Slider::new(&mut look.brightness, -20.0..=30.0).suffix(" dB").fixed_decimals(0));
+                ui.end_row();
+                ui.label("Range");
+                ui.add(egui::Slider::new(&mut look.range, 10.0..=80.0).suffix(" dB").fixed_decimals(0)).on_hover_text("Less range gives more contrast.");
+                ui.end_row();
+            });
+            if ui.button("Reset Waterfall").clicked() {
+                *look = Look::default();
+            }
+            ui.separator();
             ui.label(RichText::new("Extra Frequencies").strong());
             let mut removed = None;
             for (i, (proto, mhz)) in draft.freqs.iter().enumerate() {
@@ -468,6 +495,8 @@ impl App {
     fn waterfall_panel(&mut self, ui: &mut egui::Ui) {
         {
             let mut wf = self.station.waterfall.lock().unwrap();
+            // The draft, so that a slider shows its effect as it moves.
+            wf.set_look(self.draft.look);
             if wf.dirty || self.texture.is_none() {
                 let image = wf.image();
                 match &mut self.texture {
@@ -479,6 +508,26 @@ impl App {
         }
         let Some(texture) = &self.texture else { return };
         let (area, response) = ui.allocate_exact_size(ui.available_size(), Sense::click());
+        // RX goes to whoever is being worked, else whoever is selected, each
+        // time they are heard. A right click moves it by hand.
+        let passband = {
+            let view = self.station.view.lock().unwrap();
+            let selected = self.selected.as_ref().and_then(|l| Some(seq::parse(&l.text)?.from));
+            if let Some(call) = view.partner.clone().or(selected) {
+                let latest = view.lines.iter().rev().find(|l| !l.ours && seq::parse(&l.text).is_some_and(|p| p.from == call));
+                if let Some(line) = latest {
+                    let from = Some((call, line.start_ms));
+                    if self.rx_from != from {
+                        self.rx_from = from;
+                        self.rx_hz = line.freq;
+                    }
+                }
+            }
+            view.radio.tx_slice().and_then(|s| s.passband())
+        };
+        if let Some(at) = response.interact_pointer_pos().filter(|_| response.secondary_clicked()) {
+            self.rx_hz = ((at.x - area.left()) / area.width() * MAX_HZ).round().clamp(0.0, MAX_HZ);
+        }
         if let Some(at) = response.interact_pointer_pos().filter(|_| response.clicked()) {
             self.draft.tx_hz = ((at.x - area.left()) / area.width() * MAX_HZ).round().clamp(200.0, 3000.0);
             // A spot picked by hand stays put.
@@ -502,9 +551,27 @@ impl App {
             painter.rect_filled(Rect::from_min_size(at, text.size()).expand(2.0), 2.0, Color32::from_rgb(250, 215, 80));
             painter.galley(at, text, Color32::BLACK);
         }
-        // Where we would transmit.
+        // What the radio's filter lets through.
+        if let Some((low, high)) = passband {
+            let shade = Rect::from_min_max(egui::pos2(x(low), picture.top()), egui::pos2(x(high.min(MAX_HZ)), picture.bottom()));
+            painter.rect_filled(shade, 0.0, Color32::from_rgba_unmultiplied(70, 160, 255, 14));
+            for edge in [shade.left(), shade.right()] {
+                painter.vline(edge, picture.y_range(), Stroke::new(1.0_f32, Color32::from_rgb(120, 190, 255)));
+            }
+        }
+        // Where we would transmit (red) and are listening (green). RX is dashed
+        // so that TX still shows when the two are together.
         let tx = x(if self.draft.auto_tx { self.station.view.lock().unwrap().tx_hz } else { self.draft.tx_hz });
-        painter.line_segment([egui::pos2(tx, picture.top()), egui::pos2(tx, picture.bottom())], Stroke::new(1.0_f32, Color32::RED));
+        let rx = x(self.rx_hz);
+        let (red, green) = (Color32::from_rgb(255, 50, 40), Color32::from_rgb(60, 255, 90));
+        painter.vline(tx, picture.y_range(), Stroke::new(2.0_f32, red));
+        painter.extend(egui::Shape::dashed_line(&[egui::pos2(rx, picture.top()), egui::pos2(rx, picture.bottom())], Stroke::new(2.0_f32, green), 8.0, 5.0));
+        for (at, name, color, up) in [(tx, "TX", red, 2.0), (rx, "RX", green, 18.0)] {
+            let text = painter.layout_no_wrap(name.to_string(), FontId::monospace(11.0), Color32::BLACK);
+            let corner = egui::pos2(at + 3.0, picture.bottom() - text.size().y - up);
+            painter.rect_filled(Rect::from_min_size(corner, text.size()).expand(1.0), 2.0, color);
+            painter.galley(corner, text, Color32::BLACK);
+        }
         // Ticks where the latest period's stations are.
         let view = self.station.view.lock().unwrap();
         let latest = view.lines.iter().rev().find(|l| !l.ours).map(|l| l.start_ms);
@@ -571,10 +638,7 @@ impl App {
             .lines
             .iter()
             .rev()
-            .filter(|l| {
-                let Some(p) = seq::parse(&l.text) else { return l.ours };
-                l.ours || p.to.as_deref() == Some(me.as_str()) || view.partner.as_deref() == Some(p.from.as_str())
-            })
+            .filter(|l| contact_color(l, me, view.partner.as_deref()).is_some())
             .take(30)
             .collect();
         rows.reverse();
@@ -590,8 +654,9 @@ impl App {
                 }
                 let db = if line.ours { " TX".to_string() } else { format!("{:>3.0}", line.snr) };
                 let text = RichText::new(format!("{}  {db}  {}", hhmmss(line.start_ms / 1000), line.text)).monospace();
-                // Theirs in red, ours in yellow.
-                ui.label(text.color(if line.ours { Color32::from_rgb(250, 215, 80) } else { Color32::from_rgb(255, 90, 80) }));
+                if let Some(color) = contact_color(line, me, view.partner.as_deref()) {
+                    ui.label(text.color(color));
+                }
             }
         });
     }
@@ -810,6 +875,23 @@ fn passes_cq_only(line: &Line, me: &str, partner: Option<&str>) -> bool {
     line.text == "CQ" || line.text.starts_with("CQ ") || concerns_us(line, me, partner)
 }
 
+/// How a line looks in the contact pane, if it belongs there: ours in yellow,
+/// what is said to us in red, and the station we are calling still calling CQ
+/// in grey. What it says to others is left out.
+fn contact_color(line: &Line, me: &str, partner: Option<&str>) -> Option<Color32> {
+    if line.ours {
+        return Some(Color32::from_rgb(250, 215, 80));
+    }
+    let p = seq::parse(&line.text)?;
+    if p.to.as_deref() == Some(me) {
+        Some(Color32::from_rgb(255, 90, 80))
+    } else if partner == Some(p.from.as_str()) && p.to.is_none() {
+        Some(Color32::from_gray(140))
+    } else {
+        None
+    }
+}
+
 fn key_button(text: String) -> egui::Button<'static> {
     egui::Button::new(RichText::new(text).size(11.5)).min_size(egui::vec2(92.0, 18.0))
 }
@@ -886,6 +968,16 @@ mod tests {
         assert!(shows("K1ABC N0AAA -05") && shows("K1ABC N0AAA DM79") && shows("N0AAA W9XYZ 73"));
         assert!(!shows("N0AAA K2DEF -05"));
         assert!(passes_cq_only(&line("W9XYZ K1ABC FN42", true), "K1ABC", None));
+    }
+
+    #[test]
+    fn contact_pane_leaves_out_what_the_partner_says_to_others() {
+        let line = |text: &str| Line { start_ms: 0, snr: 0.0, dt: 0.0, freq: 0.0, text: text.into(), tags: Default::default(), ours: false, band: None };
+        let color = |text| contact_color(&line(text), "K1ABC", Some("W9XYZ"));
+        assert_eq!(color("CQ W9XYZ EM48"), Some(Color32::from_gray(140)));
+        assert_eq!(color("K1ABC W9XYZ -05"), Some(Color32::from_rgb(255, 90, 80)));
+        assert_eq!(color("N0AAA W9XYZ -05"), None);
+        assert_eq!(color("CQ N0AAA DM79"), None);
     }
 
     #[test]
