@@ -42,17 +42,66 @@ fn field<'a>(record: &'a str, name: &str) -> Option<&'a str> {
     record.get(close + 1..close + 1 + len)
 }
 
-/// (call, grid, band) of every record.
-fn contacts(adif: &str) -> impl Iterator<Item = (String, String, String)> + '_ {
+/// The records after the header.
+fn records(adif: &str) -> impl Iterator<Item = &str> {
     let lower = adif.to_ascii_lowercase();
     let body = lower.find("<eoh>").map_or(0, |i| i + 5);
+    let ends: Vec<usize> = lower[body..].match_indices("<eor>").map(|(i, _)| body + i).collect();
     let mut start = body;
-    lower[body..].match_indices("<eor>").map(|(i, _)| body + i).collect::<Vec<_>>().into_iter().filter_map(move |end| {
+    ends.into_iter().map(move |end| {
         let record = &adif[start..end];
         start = end + 5;
+        record
+    })
+}
+
+/// (call, grid, band) of every record.
+fn contacts(adif: &str) -> impl Iterator<Item = (String, String, String)> + '_ {
+    records(adif).filter_map(|record| {
         let text = |name| field(record, name).unwrap_or("").to_ascii_uppercase();
         Some((field(record, "call")?.to_ascii_uppercase(), text("gridsquare"), text("band").to_ascii_lowercase()))
     })
+}
+
+/// One logged contact, for the log window.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Entry {
+    pub date: String,
+    pub time: String,
+    pub call: String,
+    pub band: String,
+    pub mode: String,
+    pub grid: String,
+    pub sent: String,
+    pub received: String,
+}
+
+/// Every contact in a log file, oldest first.
+pub fn entries(path: &Path) -> Vec<Entry> {
+    let Ok(bytes) = std::fs::read(path) else { return Vec::new() };
+    records(&String::from_utf8_lossy(&bytes))
+        .filter_map(|record| {
+            let text = |name| field(record, name).unwrap_or("").to_string();
+            let mode = field(record, "submode").map_or_else(|| text("mode"), String::from);
+            let (date, time) = (text("qso_date"), text("time_on"));
+            Some(Entry {
+                date: match (date.get(..4), date.get(4..6), date.get(6..8)) {
+                    (Some(y), Some(m), Some(d)) => format!("{y}-{m}-{d}"),
+                    _ => date,
+                },
+                time: match (time.get(..2), time.get(2..4)) {
+                    (Some(h), Some(m)) => format!("{h}:{m}"),
+                    _ => time,
+                },
+                call: field(record, "call")?.to_ascii_uppercase(),
+                band: text("band").to_ascii_lowercase(),
+                mode,
+                grid: text("gridsquare"),
+                sent: text("rst_sent"),
+                received: text("rst_rcvd"),
+            })
+        })
+        .collect()
 }
 
 pub struct Contact<'a> {
@@ -203,6 +252,10 @@ mod tests {
 
         let partner = Partner { call: "W9XYZ".into(), grid: "EM48".into(), sent: Some(-8), received: Some(3), started: 1_798_288_215 };
         log.add(&Contact { partner: &partner, proto: Proto::Ft4, ended: 1_798_288_275, mhz: 14.081_2, my_call: "N0CALL", my_grid: "AA00" }).unwrap();
+        let listed = entries(&ours);
+        let last = listed.last().unwrap();
+        assert_eq!((last.date.as_str(), last.time.as_str(), last.call.as_str(), last.mode.as_str()), ("2026-12-26", "12:30", "W9XYZ", "FT4"));
+        assert_eq!(listed.len(), 2);
         let again = Logbook::open(&ours, None, None).unwrap();
         assert!(again.worked("W9XYZ", Some("20m")) && again.worked("K1ABC", None));
         let text = std::fs::read_to_string(&ours).unwrap();

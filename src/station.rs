@@ -21,6 +21,7 @@ use crate::log::{band_for, Contact, Logbook};
 use crate::radio::{self, Radio};
 use crate::seq::{self, Parsed, Partner, Qso, Step};
 use crate::slot::{hhmmss, Slot, SlotBuffer};
+use crate::spot;
 use crate::tx::{self, Burst, Card, Transmitter};
 use crate::udp::{self, Udp};
 use crate::waterfall::Waterfall;
@@ -71,6 +72,12 @@ pub struct View {
     pub watchdog_in: Option<u64>,
     /// Entities and continents are known.
     pub has_cty: bool,
+    /// The transmit tone in use.
+    pub tx_hz: f32,
+    /// Who is being worked.
+    pub partner: Option<String>,
+    /// Changes whenever a contact is logged.
+    pub log_version: u64,
     pub udp_error: Option<String>,
     /// Spots waiting to go to PSK Reporter.
     pub psk_waiting: usize,
@@ -93,7 +100,8 @@ pub enum Command {
 
 enum Input {
     Command(Command),
-    Decoded(Proto, u64, Vec<Line>, Duration),
+    /// A slot's decodes, and its power spectrum.
+    Decoded(Proto, u64, Vec<Line>, Duration, Vec<f32>),
     /// The window has closed. The decoder holds a sender, so dropping ours is not enough.
     Quit,
 }
@@ -152,7 +160,10 @@ pub fn start(config: Config, ctx: egui::Context) -> Handle {
         loop {
             match inputs.recv_timeout(Duration::from_millis(20)) {
                 Ok(Input::Command(c)) => station.command(c),
-                Ok(Input::Decoded(proto, start, lines, took)) => station.decoded(proto, start, lines, took),
+                Ok(Input::Decoded(proto, start, lines, took, spectrum)) => {
+                    station.heard_spectrum(start, spectrum);
+                    station.decoded(proto, start, lines, took);
+                }
                 Ok(Input::Quit) | Err(mpsc::RecvTimeoutError::Disconnected) => break,
                 Err(mpsc::RecvTimeoutError::Timeout) => {}
             }
@@ -168,7 +179,7 @@ pub fn start(config: Config, ctx: egui::Context) -> Handle {
 }
 
 /// Decodes on its own thread. Ends when the station drops its slot sender.
-fn decoder_thread(slots: Receiver<(Proto, Slot)>, results: Sender<Input>) {
+fn decoder_thread(slots: Receiver<(Proto, Slot, String)>, results: Sender<Input>) {
     // A weak link: results are dropped once the window has closed.
     std::thread::spawn(move || {
         // One decoder per mode for the whole session, so callsigns and a7 carry over.
@@ -179,7 +190,16 @@ fn decoder_thread(slots: Receiver<(Proto, Slot)>, results: Sender<Input>) {
             d
         };
         let (mut ft8, mut ft4) = (new(Proto::Ft8), new(Proto::Ft4));
-        for (proto, slot) in slots {
+        let mut known = String::new();
+        for (proto, slot, my_call) in slots {
+            // With our call the decoder can look for replies to us, and read it when hashed.
+            if my_call != known {
+                for d in [&mut ft8, &mut ft4] {
+                    d.params_mut().station.call = my_call.clone();
+                    d.learn_callsign(&my_call);
+                }
+                known = my_call;
+            }
             let started = Instant::now();
             let decoder = if proto == Proto::Ft8 { &mut ft8 } else { &mut ft4 };
             let period = (slot.start_ms / proto.period_ms()) as i64;
@@ -198,7 +218,8 @@ fn decoder_thread(slots: Receiver<(Proto, Slot)>, results: Sender<Input>) {
                 })
                 .collect();
             lines.sort_by(|a, b| a.freq.total_cmp(&b.freq));
-            if results.send(Input::Decoded(proto, slot.start_ms, lines, started.elapsed())).is_err() {
+            let spectrum = spot::spectrum(&slot.samples);
+            if results.send(Input::Decoded(proto, slot.start_ms, lines, started.elapsed(), spectrum)).is_err() {
                 break;
             }
         }
@@ -209,7 +230,7 @@ struct Station {
     config: Config,
     view: Arc<Mutex<View>>,
     waterfall: Arc<Mutex<Waterfall>>,
-    slots: Sender<(Proto, Slot)>,
+    slots: Sender<(Proto, Slot, String)>,
     stream: Option<cpal::Stream>,
     chunks: Receiver<Chunk>,
     last_audio: Instant,
@@ -225,6 +246,11 @@ struct Station {
     hop_since: Option<Instant>,
     retuned: Option<Instant>,
     band: Option<&'static str>,
+    /// The transmit tone in use.
+    tx_hz: f32,
+    /// What was last on the air in even and odd periods.
+    occupied: [Option<(Instant, Vec<f32>)>; 2],
+    logged: u64,
     udp: Option<Udp>,
     psk: Option<Reporter>,
     /// `Some` means transmitting is enabled.
@@ -238,7 +264,7 @@ struct Station {
 }
 
 impl Station {
-    fn new(config: Config, view: Arc<Mutex<View>>, waterfall: Arc<Mutex<Waterfall>>, slots: Sender<(Proto, Slot)>) -> Self {
+    fn new(config: Config, view: Arc<Mutex<View>>, waterfall: Arc<Mutex<Waterfall>>, slots: Sender<(Proto, Slot, String)>) -> Self {
         let radio = Radio::connect(&config.radio);
         let transmitter = Self::transmitter(&radio, &config);
         let cty = config.cty.as_deref().and_then(Cty::load).map(Arc::new);
@@ -251,6 +277,7 @@ impl Station {
             }
         };
         let proto = config.proto;
+        let tx_hz = config.tx_hz;
         let mut station = Self {
             config,
             view,
@@ -268,6 +295,9 @@ impl Station {
             hop_since: None,
             retuned: None,
             band: None,
+            tx_hz,
+            occupied: [None, None],
+            logged: 0,
             udp: None,
             psk: None,
             qso: None,
@@ -316,7 +346,7 @@ impl Station {
             report: partner.sent.map(seq::report).unwrap_or_default(),
             tx_enabled: self.qso.is_some() || self.auto.on(),
             transmitting: self.transmitter.on_air(),
-            tx_hz: self.config.tx_hz as u32,
+            tx_hz: self.tx_hz as u32,
             my_call: self.config.my_call.clone(),
             my_grid: self.config.my_grid.clone(),
             tx_message: self.qso.as_ref().map(Qso::message).unwrap_or_default(),
@@ -417,6 +447,9 @@ impl Station {
                 if old.psk_on != self.config.psk_on || old.my_call != self.config.my_call || old.my_grid != self.config.my_grid {
                     self.open_psk();
                 }
+                if !self.config.auto_tx {
+                    self.tx_hz = self.config.tx_hz;
+                }
                 let filter = &self.config.filter;
                 self.auto.queue.retain(|w| !filter.ignores(&w.call));
             }
@@ -430,6 +463,10 @@ impl Station {
             Command::Answer(line) => {
                 if let Some(why) = self.not_ready() {
                     self.halt(Some(why));
+                    return;
+                }
+                if seq::parse(&line.text).is_some_and(|p| !seq::is_standard(&p.from) && !seq::is_standard(&self.config.my_call)) {
+                    self.view.lock().unwrap().status = "FT8/FT4 cannot carry two compound calls in one contact".into();
                     return;
                 }
                 self.answer(&line);
@@ -468,7 +505,33 @@ impl Station {
         // The next period, whichever it is.
         self.parity = (unix_ms() / self.config.proto.period_ms() + 1) % 2;
         self.sends = Default::default();
-        self.qso = Some(Qso::call_cq(&self.config.my_call, &self.config.my_grid));
+        let mut qso = Qso::call_cq(&self.config.my_call, &self.config.my_grid);
+        qso.cq_to = seq::cq_word(&self.config.cq_to);
+        self.pick_tx_spot();
+        self.qso = Some(qso);
+    }
+
+    /// Note what a slot had on it, unless it was one we transmitted in.
+    fn heard_spectrum(&mut self, start_ms: u64, spectrum: Vec<f32>) {
+        let period = start_ms / self.config.proto.period_ms();
+        if period != self.sent_period {
+            self.occupied[(period % 2) as usize] = Some((Instant::now(), spectrum));
+        }
+    }
+
+    /// Before starting something, move to a quiet tone if asked to.
+    fn pick_tx_spot(&mut self) {
+        if !self.config.auto_tx {
+            return;
+        }
+        let fresh = self.occupied.iter().flatten().filter(|(at, _)| at.elapsed() < Duration::from_secs(120));
+        if let Some(busy) = spot::merge(fresh.map(|(_, s)| s.as_slice())) {
+            let width = match self.config.proto {
+                Proto::Ft8 => 50.0,
+                Proto::Ft4 => 85.0,
+            };
+            self.tx_hz = spot::clear_tone(&busy, width, self.tx_hz);
+        }
     }
 
     /// Start working the sender of a decode.
@@ -483,6 +546,7 @@ impl Station {
         }
         self.auto.remove(&heard.from);
         self.sends = Default::default();
+        self.pick_tx_spot();
         self.qso = Some(qso);
     }
 
@@ -580,7 +644,7 @@ impl Station {
             partner,
             proto: self.config.proto,
             ended: unix_ms() / 1000,
-            mhz: mhz + f64::from(self.config.tx_hz) / 1e6,
+            mhz: mhz + f64::from(self.tx_hz) / 1e6,
             my_call: &self.config.my_call,
             my_grid: &self.config.my_grid,
         };
@@ -590,6 +654,7 @@ impl Station {
             Some(Err(e)) => format!("NOT LOGGED ({e}): {}", log::record(&contact)),
             None => format!("NOT LOGGED (no log file): {}", log::record(&contact)),
         };
+        self.logged += 1;
         self.view.lock().unwrap().status = status;
         if let Some(udp) = &self.udp {
             udp.logged(&udp::Logged {
@@ -698,7 +763,7 @@ impl Station {
             self.last_audio = Instant::now();
             self.waterfall.lock().unwrap().feed(&chunk.samples);
             if let Some(slot) = self.buffer.push(&chunk.samples, chunk.at) {
-                let _ = self.slots.send((self.config.proto, slot));
+                let _ = self.slots.send((self.config.proto, slot, self.config.my_call.clone()));
             }
             changed = true;
         }
@@ -735,6 +800,9 @@ impl Station {
         let dwell = Duration::from_secs(u64::from(self.config.hop_min.max(1)) * 60);
         view.hop_in = self.hop_since.map(|t| dwell.saturating_sub(t.elapsed()).as_secs());
         view.watchdog_in = (self.qso.is_some() || self.auto.on()).then(|| watchdog.saturating_sub(self.touched.elapsed()).as_secs());
+        view.tx_hz = self.tx_hz;
+        view.partner = self.qso.as_ref().filter(|q| q.step != Step::Cq).map(|q| q.partner.call.clone());
+        view.log_version = self.logged;
         view.psk_waiting = self.psk.as_ref().map_or(0, Reporter::waiting);
         changed
     }
@@ -749,7 +817,7 @@ impl Station {
         }
         let Some(qso) = self.qso.as_mut() else { return };
         let message = qso.message();
-        let (mut samples, offset) = match tx::waveform(proto, &message, self.config.tx_hz, self.config.level) {
+        let (mut samples, offset) = match tx::waveform(proto, &message, self.tx_hz, self.config.level) {
             Ok(w) => w,
             Err(e) => return self.halt(Some(e)),
         };
@@ -770,7 +838,7 @@ impl Station {
             start_ms: period * proto.period_ms(),
             snr: 0.0,
             dt: 0.0,
-            freq: self.config.tx_hz,
+            freq: self.tx_hz,
             text: message,
             tags: Tags::default(),
             ours: true,
@@ -831,6 +899,8 @@ mod tests {
             udp_server: String::new(),
             udp_accept: false,
             psk_on: false,
+            cq_to: String::new(),
+            auto_tx: false,
         }
     }
 
@@ -893,6 +963,22 @@ mod tests {
         assert_eq!(partner(&station).as_deref(), Some("N0AAA"), "the queued caller is next");
         hear(&mut station, &["W5ZZZ N0AAA -03"]);
         assert_eq!(station.qso.as_ref().unwrap().step, Step::Cq, "back to CQ when they go elsewhere");
+    }
+
+    #[test]
+    fn moves_the_tone_off_a_busy_spot_and_calls_a_directed_cq() {
+        let (mut station, _played, _commands) = station("spot");
+        station.config.auto_tx = true;
+        station.config.cq_to = "POTA".into();
+        // Noise with a strong signal where we are.
+        let mut spectrum = vec![1.0; spot::BINS];
+        for bin in spot::bin(1480.0)..spot::bin(1580.0) {
+            spectrum[bin] = 100.0;
+        }
+        station.heard_spectrum(7_500, spectrum);
+        station.command(Command::CallCq);
+        assert_eq!(station.qso.as_ref().unwrap().message(), "CQ POTA K1ABC FN42");
+        assert!(station.tx_hz + 50.0 < 1480.0 || station.tx_hz > 1580.0, "{}", station.tx_hz);
     }
 
     #[test]

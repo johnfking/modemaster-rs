@@ -23,6 +23,7 @@ mod compare;
 mod station;
 mod record;
 mod slot;
+mod spot;
 mod synth;
 mod waterfall;
 

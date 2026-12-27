@@ -30,6 +30,21 @@ fn is_call(w: &str) -> bool {
     w.len() >= 3 && w.chars().any(|c| c.is_ascii_digit()) && w.chars().any(|c| c.is_ascii_alphabetic())
 }
 
+/// Whether a call fits the standard message, with or without /P or /R. Others,
+/// such as PJ4/K1ABC, can only be sent in full in some messages.
+pub fn is_standard(call: &str) -> bool {
+    let base = call.strip_suffix("/P").or_else(|| call.strip_suffix("/R")).unwrap_or(call);
+    mfsk_core::msg::wsjt77::pack28(base).is_some()
+}
+
+/// The word after CQ (DX, POTA, NA, a 3-digit frequency), if it can be sent.
+pub fn cq_word(text: &str) -> Option<String> {
+    let w = text.trim().to_ascii_uppercase();
+    let letters = (1..=4).contains(&w.len()) && w.bytes().all(|b| b.is_ascii_uppercase());
+    let number = w.len() == 3 && w.bytes().all(|b| b.is_ascii_digit());
+    (letters || number).then_some(w)
+}
+
 fn payload(w: Option<&str>) -> Option<Payload> {
     let Some(w) = w else { return Some(Payload::None) };
     let signed = |s: &str| (s.starts_with('+') || s.starts_with('-')).then(|| s.parse::<i32>().ok()).flatten();
@@ -95,6 +110,8 @@ pub struct Qso {
     pub step: Step,
     pub partner: Partner,
     logged: bool,
+    /// Directed CQ: the word after "CQ".
+    pub cq_to: Option<String>,
 }
 
 /// What to do after a period.
@@ -108,7 +125,7 @@ pub struct Outcome {
 
 impl Qso {
     pub fn call_cq(my_call: &str, my_grid: &str) -> Self {
-        Self { my_call: my_call.into(), my_grid: my_grid.into(), step: Step::Cq, partner: Partner::default(), logged: false }
+        Self { my_call: my_call.into(), my_grid: my_grid.into(), step: Step::Cq, partner: Partner::default(), logged: false, cq_to: None }
     }
 
     /// Start from a message the operator picked. `snr` is how we heard it.
@@ -136,13 +153,34 @@ impl Qso {
         let (me, him) = (&self.my_call, &self.partner.call);
         let grid = &self.my_grid[..self.my_grid.len().min(4)];
         let sent = report(self.partner.sent.unwrap_or(0));
+        // A non-standard call goes in full only in CQ, sign-offs and its own first
+        // call; reports are standard messages that carry it as a hash, "<...>".
+        let (mine_odd, his_odd) = (!is_standard(me), self.step != Step::Cq && !is_standard(him));
+        let report = match self.step {
+            Step::Tx2 => sent,
+            Step::Tx3 => format!("R{sent}"),
+            _ => String::new(),
+        };
         match self.step {
-            Step::Cq => format!("CQ {me} {grid}"),
+            Step::Cq if mine_odd => format!("CQ {me}"),
+            Step::Cq => match &self.cq_to {
+                Some(to) => format!("CQ {to} {me} {grid}"),
+                None => format!("CQ {me} {grid}"),
+            },
+            Step::Tx1 if mine_odd => format!("<{him}> {me}"),
+            Step::Tx1 if his_odd => format!("<{him}> {me} {grid}"),
             Step::Tx1 => format!("{him} {me} {grid}"),
-            Step::Tx2 => format!("{him} {me} {sent}"),
-            Step::Tx3 => format!("{him} {me} R{sent}"),
-            Step::Tx4 => format!("{him} {me} RR73"),
-            Step::Tx5 => format!("{him} {me} 73"),
+            Step::Tx2 | Step::Tx3 if mine_odd => format!("{him} <{me}> {report}"),
+            Step::Tx2 | Step::Tx3 if his_odd => format!("<{him}> {me} {report}"),
+            Step::Tx2 | Step::Tx3 => format!("{him} {me} {report}"),
+            Step::Tx4 | Step::Tx5 => {
+                let end = if self.step == Step::Tx4 { "RR73" } else { "73" };
+                match () {
+                    _ if mine_odd => format!("<{him}> {me} {end}"),
+                    _ if his_odd => format!("{him} <{me}> {end}"),
+                    _ => format!("{him} {me} {end}"),
+                }
+            }
         }
     }
 
@@ -282,6 +320,42 @@ mod tests {
         let mut q = Qso::answer("W9XYZ", "EM48", &parse("CQ K1ABC FN42").unwrap(), -5, 100);
         assert!(!q.heard(&[], 115).finished);
         assert!(q.heard(&rx("N0AAA K1ABC -10", -5), 145).finished);
+    }
+
+    #[test]
+    fn standard_and_compound_calls() {
+        for call in ["K1ABC", "W9XYZ/P", "G4AAA/R", "VK9XY"] {
+            assert!(is_standard(call), "{call}");
+        }
+        for call in ["PJ4/K1ABC", "W1AW/7", "K1ABC/QRP"] {
+            assert!(!is_standard(call), "{call}");
+        }
+        assert_eq!(cq_word(" pota "), Some("POTA".into()));
+        assert_eq!((cq_word("TOOLONG"), cq_word("A1"), cq_word("")), (None, None, None));
+    }
+
+    /// Every message of a contact with one compound call can be encoded, and
+    /// reads back with the same sender and recipient.
+    #[test]
+    fn compound_call_messages_encode() {
+        use mfsk_core::msg::wsjt77::{pack77_message, Pack77Options};
+        for (me, him) in [("PJ4/K1ABC", "W9XYZ"), ("W9XYZ", "PJ4/K1ABC")] {
+            let mut q = Qso::answer(me, "FK52", &parse(&format!("CQ {him}")).unwrap(), -5, 1);
+            q.partner.sent = Some(-5);
+            for step in [Step::Tx1, Step::Tx2, Step::Tx3, Step::Tx4, Step::Tx5] {
+                q.step = step;
+                let text = q.message();
+                assert!(pack77_message(&text, &Pack77Options::new()).is_ok(), "{text}");
+                let p = parse(&text).unwrap();
+                assert_eq!((p.to.as_deref(), p.from.as_str()), (Some(him), me), "{text}");
+            }
+            let cq = Qso::call_cq(me, "FK52").message();
+            assert!(pack77_message(&cq, &Pack77Options::new()).is_ok(), "{cq}");
+        }
+        let mut q = Qso::call_cq("K1ABC", "FN42");
+        q.cq_to = Some("POTA".into());
+        assert_eq!(q.message(), "CQ POTA K1ABC FN42");
+        assert!(pack77_message(&q.message(), &Pack77Options::new()).is_ok());
     }
 
     #[test]

@@ -8,6 +8,7 @@ use crate::audio;
 use crate::auto::CONTINENTS;
 use crate::band::Proto;
 use crate::config::Config;
+use crate::log::{self, Entry};
 use crate::slot::hhmmss;
 use crate::station::{self, Command, Handle};
 use crate::waterfall::MAX_HZ;
@@ -21,6 +22,10 @@ pub struct App {
     devices: Vec<String>,
     texture: Option<egui::TextureHandle>,
     show_filters: bool,
+    show_log: bool,
+    /// The log window's contents, and the log version they were read at.
+    log: Option<(u64, Vec<Entry>)>,
+    search: String,
 }
 
 impl App {
@@ -33,6 +38,9 @@ impl App {
             devices: audio::input_devices(),
             texture: None,
             show_filters: false,
+            show_log: false,
+            log: None,
+            search: String::new(),
         }
     }
 
@@ -94,24 +102,34 @@ impl App {
             }
             ui.separator();
             ui.label("TX Hz");
-            ui.add(egui::DragValue::new(&mut draft.tx_hz).clamp_range(200.0..=3000.0).speed(5.0));
+            if draft.auto_tx {
+                ui.monospace(format!("{:.0}", view.tx_hz));
+            } else {
+                ui.add(egui::DragValue::new(&mut draft.tx_hz).clamp_range(200.0..=3000.0).speed(5.0));
+            }
+            ui.checkbox(&mut draft.auto_tx, "find clear spot");
             ui.label("Audio level");
             ui.add(egui::Slider::new(&mut draft.level, 0.05..=1.0).show_value(true));
             ui.label("Watchdog min");
             ui.add(egui::DragValue::new(&mut draft.watchdog_min).clamp_range(1..=15));
         });
         ui.horizontal(|ui| {
+            ui.label("CQ to");
+            let r = ui.add(egui::TextEdit::singleline(&mut draft.cq_to).char_limit(4).hint_text("any").desired_width(40.0));
+            editing |= r.has_focus();
+            ui.separator();
             let (mut cq, mut call) = (view.auto_cq, view.auto_call);
             let changed = ui.toggle_value(&mut cq, "Auto CQ").changed() | ui.toggle_value(&mut call, "Auto Call").changed();
             if changed {
                 self.station.send(Command::Auto { cq, call });
             }
             ui.toggle_value(&mut self.show_filters, "Settings");
+            ui.toggle_value(&mut self.show_log, "Log");
             let mut hopping = view.hop_in.is_some();
             if ui.toggle_value(&mut hopping, "Band hop").changed() {
                 self.station.send(Command::Hop(hopping));
             }
-            if view.hop_in.is_some() && self.draft.hop_bands.is_empty() {
+            if view.hop_in.is_some() && draft.hop_bands.is_empty() {
                 ui.colored_label(Color32::LIGHT_RED, "tick the bands to hop between in Settings");
             } else if let Some(s) = view.hop_in {
                 ui.weak(format!("next hop {}:{:02}", s / 60, s % 60));
@@ -166,6 +184,7 @@ impl App {
         if !editing {
             self.draft.my_call = self.draft.my_call.trim().to_uppercase();
             self.draft.my_grid = self.draft.my_grid.trim().to_string();
+            self.draft.cq_to = self.draft.cq_to.trim().to_uppercase();
             self.apply();
         }
     }
@@ -272,6 +291,8 @@ impl App {
         let (area, response) = ui.allocate_exact_size(ui.available_size(), Sense::click());
         if let Some(at) = response.interact_pointer_pos().filter(|_| response.clicked()) {
             self.draft.tx_hz = ((at.x - area.left()) / area.width() * MAX_HZ).round().clamp(200.0, 3000.0);
+            // A spot picked by hand stays put.
+            self.draft.auto_tx = false;
         }
         let picture = Rect::from_min_max(area.min + egui::vec2(0.0, 16.0), area.max);
         let painter = ui.painter_at(area);
@@ -283,7 +304,7 @@ impl App {
             painter.text(egui::pos2(at, area.top()), Align2::CENTER_TOP, hz.to_string(), FontId::monospace(10.0), Color32::GRAY);
         }
         // Where we would transmit.
-        let tx = x(self.draft.tx_hz);
+        let tx = x(if self.draft.auto_tx { self.station.view.lock().unwrap().tx_hz } else { self.draft.tx_hz });
         painter.line_segment([egui::pos2(tx, picture.top()), egui::pos2(tx, picture.bottom())], Stroke::new(1.0_f32, Color32::RED));
         // Ticks where the latest period's stations are.
         let view = self.station.view.lock().unwrap();
@@ -292,6 +313,71 @@ impl App {
             let at = x(line.freq);
             painter.line_segment([egui::pos2(at, picture.top()), egui::pos2(at, picture.top() + 10.0)], Stroke::new(2.0_f32, Color32::WHITE));
         }
+    }
+
+    /// Just the current exchange: what we sent, what was sent to us, and the partner.
+    fn contact_panel(&mut self, ui: &mut egui::Ui) {
+        let view = self.station.view.lock().unwrap();
+        let me = &self.config.my_call;
+        match &view.partner {
+            Some(call) => ui.label(RichText::new(format!("Working {call}")).strong()),
+            None => ui.label(RichText::new("This contact").strong()),
+        };
+        ui.separator();
+        let mut rows: Vec<_> = view
+            .lines
+            .iter()
+            .rev()
+            .filter(|l| {
+                let Some(p) = seq::parse(&l.text) else { return l.ours };
+                l.ours || p.to.as_deref() == Some(me.as_str()) || view.partner.as_deref() == Some(p.from.as_str())
+            })
+            .take(30)
+            .collect();
+        rows.reverse();
+        egui::ScrollArea::vertical().auto_shrink([false, false]).stick_to_bottom(true).show(ui, |ui| {
+            for line in rows {
+                let db = if line.ours { " TX".to_string() } else { format!("{:>3.0}", line.snr) };
+                let text = RichText::new(format!("{}  {db}  {}", hhmmss(line.start_ms / 1000), line.text)).monospace();
+                ui.label(if line.ours { text.color(Color32::from_rgb(250, 215, 80)) } else { text });
+            }
+        });
+    }
+
+    fn log_window(&mut self, ctx: &egui::Context) {
+        if !self.show_log {
+            // Read the file afresh next time it is opened.
+            self.log = None;
+            return;
+        }
+        let (version, path) = {
+            let view = self.station.view.lock().unwrap();
+            (view.log_version, view.log_path.clone())
+        };
+        if self.log.as_ref().is_none_or(|(v, _)| *v != version) {
+            let mut entries = log::entries(&path);
+            entries.reverse();
+            self.log = Some((version, entries));
+        }
+        let Some((_, entries)) = &self.log else { return };
+        let search = &mut self.search;
+        egui::Window::new("Log").open(&mut self.show_log).default_size([520.0, 420.0]).show(ctx, |ui| {
+            ui.add(egui::TextEdit::singleline(search).hint_text("search call, grid, band or date"));
+            let wanted = search.trim().to_ascii_uppercase();
+            let shown: Vec<&Entry> = entries
+                .iter()
+                .filter(|e| wanted.is_empty() || [&e.call, &e.grid, &e.band, &e.date].iter().any(|f| f.to_ascii_uppercase().contains(&wanted)))
+                .collect();
+            let row = |e: [&str; 8]| format!("{:<10} {:<5} {:<11} {:<4} {:<4} {:<6} {:>3} {:>3}", e[0], e[1], e[2], e[3], e[4], e[5], e[6], e[7]);
+            ui.weak(format!("{} of {} contacts, newest first", shown.len(), entries.len()));
+            ui.monospace(row(["Date", "UTC", "Call", "Band", "Mode", "Grid", "Snt", "Rcv"]));
+            let height = ui.text_style_height(&egui::TextStyle::Monospace);
+            egui::ScrollArea::vertical().auto_shrink([false, false]).show_rows(ui, height, shown.len(), |ui, rows| {
+                for e in &shown[rows] {
+                    ui.monospace(row([&e.date, &e.time, &e.call, &e.band, &e.mode, &e.grid, &e.sent, &e.received]));
+                }
+            });
+        });
     }
 
     fn decode_list(&mut self, ui: &mut egui::Ui) {
@@ -380,12 +466,14 @@ impl eframe::App for App {
             self.station.send(Command::Touch);
         }
         self.filters_window(ctx);
+        self.log_window(ctx);
         egui::TopBottomPanel::top("top").show(ctx, |ui| self.top_bar(ui));
         egui::TopBottomPanel::top("waterfall")
             .resizable(true)
             .default_height(240.0)
             .min_height(100.0)
             .show(ctx, |ui| self.waterfall_panel(ui));
+        egui::SidePanel::right("contact").default_width(330.0).min_width(220.0).show(ctx, |ui| self.contact_panel(ui));
         egui::CentralPanel::default().show(ctx, |ui| self.decode_list(ui));
         // Keep the UTC clock moving even without audio.
         ctx.request_repaint_after(Duration::from_millis(200));

@@ -23,6 +23,10 @@ pub struct Config {
     /// Bands to hop between, as names separated by spaces.
     pub hop_bands: String,
     pub hop_min: u32,
+    /// The word after "CQ" when calling, or empty.
+    pub cq_to: String,
+    /// Move the transmit tone to a quiet spot before each contact.
+    pub auto_tx: bool,
     /// Speak the WSJT-X UDP protocol to this `host:port`.
     pub udp_on: bool,
     pub udp_server: String,
@@ -69,6 +73,8 @@ impl Config {
             filter: Filter::load(|key| storage.and_then(|s| s.get_string(key))),
             hop_bands: storage.and_then(|s| s.get_string("hop_bands")).unwrap_or_default(),
             hop_min: number("hop_min", 5.0) as u32,
+            cq_to: storage.and_then(|s| s.get_string("cq_to")).unwrap_or_default(),
+            auto_tx: get("auto_tx", "-", "false") == "true",
             udp_on: get("udp_on", "-", "true") == "true",
             udp_server: storage.and_then(|s| s.get_string("udp_server")).unwrap_or_else(|| {
                 let host = ini_value(&ini, "UDPServer").unwrap_or_else(|| "127.0.0.1".into());
@@ -93,6 +99,8 @@ impl Config {
         self.filter.save(|key, value| storage.set_string(key, value));
         storage.set_string("hop_bands", self.hop_bands.clone());
         storage.set_string("hop_min", self.hop_min.to_string());
+        storage.set_string("cq_to", self.cq_to.clone());
+        storage.set_string("auto_tx", self.auto_tx.to_string());
         storage.set_string("udp_on", self.udp_on.to_string());
         storage.set_string("udp_server", self.udp_server.clone());
         storage.set_string("udp_accept", self.udp_accept.to_string());
