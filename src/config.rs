@@ -4,6 +4,7 @@ use std::path::PathBuf;
 
 use crate::auto::Filter;
 use crate::band::Proto;
+use crate::style::Styles;
 
 #[derive(Clone, PartialEq)]
 pub struct Config {
@@ -27,6 +28,11 @@ pub struct Config {
     pub cq_to: String,
     /// Move the transmit tone to a quiet spot before each contact.
     pub auto_tx: bool,
+    /// Stop transmitting above this SWR.
+    pub swr_guard: bool,
+    pub swr_limit: f32,
+    /// Colors and tags of the activity list.
+    pub styles: Styles,
     /// Speak the WSJT-X UDP protocol to this `host:port`.
     pub udp_on: bool,
     pub udp_server: String,
@@ -75,6 +81,9 @@ impl Config {
             hop_min: number("hop_min", 5.0) as u32,
             cq_to: storage.and_then(|s| s.get_string("cq_to")).unwrap_or_default(),
             auto_tx: get("auto_tx", "-", "false") == "true",
+            swr_guard: get("swr_guard", "-", "true") == "true",
+            swr_limit: number("swr_limit", 2.5),
+            styles: Styles::load(|key| storage.and_then(|s| s.get_string(key))),
             udp_on: get("udp_on", "-", "true") == "true",
             udp_server: storage.and_then(|s| s.get_string("udp_server")).unwrap_or_else(|| {
                 let host = ini_value(&ini, "UDPServer").unwrap_or_else(|| "127.0.0.1".into());
@@ -101,6 +110,9 @@ impl Config {
         storage.set_string("hop_min", self.hop_min.to_string());
         storage.set_string("cq_to", self.cq_to.clone());
         storage.set_string("auto_tx", self.auto_tx.to_string());
+        storage.set_string("swr_guard", self.swr_guard.to_string());
+        storage.set_string("swr_limit", self.swr_limit.to_string());
+        self.styles.save(|key, value| storage.set_string(key, value));
         storage.set_string("udp_on", self.udp_on.to_string());
         storage.set_string("udp_server", self.udp_server.clone());
         storage.set_string("udp_accept", self.udp_accept.to_string());

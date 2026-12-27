@@ -21,6 +21,7 @@ mod auto;
 mod clock;
 mod compare;
 mod station;
+mod style;
 mod record;
 mod slot;
 mod spot;

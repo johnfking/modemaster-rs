@@ -4,7 +4,7 @@
 
 use std::collections::{BTreeMap, HashMap};
 use std::io::{BufRead, BufReader, Write};
-use std::net::{TcpStream, ToSocketAddrs};
+use std::net::{TcpStream, ToSocketAddrs, UdpSocket};
 use std::sync::mpsc::{self, Sender, TryRecvError};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -16,8 +16,41 @@ pub struct Slice {
     pub tx: bool,
 }
 
+/// The latest transmit readings, each with when it arrived.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Meters {
+    /// Forward power, watts.
+    pub power: Option<(f32, Instant)>,
+    pub swr: Option<(f32, Instant)>,
+}
+
+/// The radio sends meters from one of these UDP ports; a FLEX-8400 uses 4993.
+const METER_SOURCE_PORTS: [u16; 2] = [4991, 4993];
+
+/// The ids of the forward-power and SWR meters in a list of meter definitions,
+/// `8.nam=FWDPWR#8.unit=dBm#...`.
+fn meter_ids(line: &str) -> (Option<u16>, Option<u16>) {
+    let Some((_, list)) = line.split_once("|meter ").or_else(|| line.split_once("|0|meter ")) else { return (None, None) };
+    let find = |name: &str| {
+        list.split('#').find_map(|item| {
+            let (id, rest) = item.split_once('.')?;
+            (rest.strip_prefix("nam=") == Some(name)).then(|| id.parse().ok()).flatten()
+        })
+    };
+    (find("FWDPWR"), find("SWR"))
+}
+
+/// The (id, raw value) pairs of a VITA-49 meter packet.
+fn meter_values(packet: &[u8]) -> impl Iterator<Item = (u16, i16)> + '_ {
+    const HEADER: usize = 28;
+    let meters = packet.len() > HEADER && packet[14..16] == [0x80, 0x02];
+    let payload = if meters { &packet[HEADER..] } else { &[] };
+    payload.chunks_exact(4).map(|c| (u16::from_be_bytes([c[0], c[1]]), i16::from_be_bytes([c[2], c[3]])))
+}
+
 #[derive(Clone, Debug, Default)]
 pub struct State {
+    pub meters: Meters,
     pub connected: bool,
     pub error: Option<String>,
     pub slices: BTreeMap<u32, Slice>,
@@ -171,6 +204,11 @@ fn run(address: &str, keys: &mpsc::Receiver<Request>, state: &Mutex<State>, keye
         Ok(seq)
     };
     send("client program wsjtz-rs")?;
+    let udp = UdpSocket::bind("0.0.0.0:0").map_err(fail)?;
+    udp.set_nonblocking(true).map_err(fail)?;
+    send(&format!("client udpport {}", udp.local_addr().map_err(fail)?.port()))?;
+    send("meter list")?;
+    let (mut power_id, mut swr_id) = (None, None);
     // Commands whose failure the operator needs to know about.
     let mut watched: HashMap<u32, &str> = HashMap::new();
     // The link dropped while we were transmitting: make sure it is unkeyed.
@@ -185,6 +223,10 @@ fn run(address: &str, keys: &mpsc::Receiver<Request>, state: &Mutex<State>, keye
         if subscribed.is_none_or(|t| t.elapsed() > Duration::from_secs(2)) {
             send("sub slice all")?;
             subscribed = Some(Instant::now());
+            // Lets the meter packets back through the firewall.
+            for port in METER_SOURCE_PORTS {
+                let _ = udp.send_to(&[0], (target.ip(), port));
+            }
         }
         loop {
             match keys.try_recv() {
@@ -230,11 +272,35 @@ fn run(address: &str, keys: &mpsc::Receiver<Request>, state: &Mutex<State>, keye
                 }
             }
         }
+        let mut packet = [0u8; 2048];
+        while let Ok((n, from)) = udp.recv_from(&mut packet) {
+            if from.ip() != target.ip() {
+                continue;
+            }
+            let now = Instant::now();
+            let mut s = state.lock().unwrap();
+            for (id, raw) in meter_values(&packet[..n]) {
+                // Both are fixed point with 7 fraction bits; power is in dBm.
+                let value = f32::from(raw) / 128.0;
+                if Some(id) == power_id {
+                    s.meters.power = Some((10f32.powf((value - 30.0) / 10.0), now));
+                } else if Some(id) == swr_id {
+                    s.meters.swr = Some((value, now));
+                }
+            }
+        }
         match reader.read_until(b'\n', &mut line) {
             Ok(0) => return Err("the radio closed the connection".into()),
             Ok(_) if line.ends_with(b"\n") => {
                 let text = String::from_utf8_lossy(&line).trim().to_string();
                 line.clear();
+                let (power, swr) = meter_ids(&text);
+                for (slot, found) in [(&mut power_id, power), (&mut swr_id, swr)] {
+                    if let Some(id) = found.filter(|id| *slot != Some(*id)) {
+                        *slot = Some(id);
+                        send(&format!("sub meter {id}"))?;
+                    }
+                }
                 let mut s = state.lock().unwrap();
                 s.connected = true;
                 if let Some((n, rest)) = text.strip_prefix('R').and_then(|r| r.split_once('|')) {
@@ -262,6 +328,12 @@ pub mod tests {
 
     /// A radio on localhost with one transmit slice; reports every command it gets.
     pub fn fake(mode: &'static str) -> (String, mpsc::Receiver<String>) {
+        fake_with_swr(mode, Some(1.2))
+    }
+
+    /// As [`fake`], sending meters at 40 W and this SWR while keyed, or no meters.
+    pub fn fake_with_swr(mode: &'static str, swr: Option<f32>) -> (String, mpsc::Receiver<String>) {
+        use std::sync::atomic::{AtomicBool, Ordering};
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let address = listener.local_addr().unwrap().to_string();
         let (tx, rx) = mpsc::channel();
@@ -269,9 +341,33 @@ pub mod tests {
             let (mut s, _) = listener.accept().unwrap();
             s.write_all(b"V1.4.0.0\nH1\n").unwrap();
             let mut mhz = "14.074000".to_string();
+            let keyed = Arc::new(AtomicBool::new(false));
             for line in BufReader::new(s.try_clone().unwrap()).lines().map_while(std::io::Result::ok) {
                 let (seq, body) = line.split_once('|').unwrap();
-                let _ = s.write_all(format!("R{}|0|\n", &seq[1..]).as_bytes());
+                let reply = if body == "meter list" { "meter 8.num=1#8.nam=FWDPWR#10.num=3#10.nam=SWR#" } else { "" };
+                let _ = s.write_all(format!("R{}|0|{reply}\n", &seq[1..]).as_bytes());
+                if let (Some(port), Some(swr)) = (body.strip_prefix("client udpport "), swr) {
+                    let (port, keyed): (u16, _) = (port.parse().unwrap(), keyed.clone());
+                    std::thread::spawn(move || {
+                        let udp = UdpSocket::bind("127.0.0.1:0").unwrap();
+                        let mut packet = vec![0u8; 28];
+                        packet[14..16].copy_from_slice(&[0x80, 0x02]);
+                        for (id, value) in [(8u16, 46.0f32), (10, swr)] {
+                            packet.extend(id.to_be_bytes());
+                            packet.extend(((value * 128.0) as i16).to_be_bytes());
+                        }
+                        // Ends with the test process.
+                        loop {
+                            if keyed.load(Ordering::SeqCst) {
+                                let _ = udp.send_to(&packet, ("127.0.0.1", port));
+                            }
+                            std::thread::sleep(Duration::from_millis(50));
+                        }
+                    });
+                }
+                if body.starts_with("xmit ") {
+                    keyed.store(body == "xmit 1", Ordering::SeqCst);
+                }
                 if let Some(f) = body.strip_prefix("slice tune 0 ") {
                     mhz = f.to_string();
                 }
@@ -292,6 +388,20 @@ pub mod tests {
             std::thread::sleep(Duration::from_millis(10));
         }
         radio.state()
+    }
+
+    #[test]
+    fn reads_meter_definitions_and_packets() {
+        // As a FLEX-8400 lists them.
+        let list = "R3|0|meter 1.src=COD-#1.num=1#1.nam=MICPEAK#8.src=TX-#8.nam=FWDPWR#8.unit=dBm#9.nam=REFPWR#10.nam=SWR#";
+        assert_eq!(meter_ids(list), (Some(8), Some(10)));
+        assert_eq!(meter_ids("S1|slice 0 in_use=1"), (None, None));
+        let mut packet = vec![0u8; 28];
+        packet[14..16].copy_from_slice(&[0x80, 0x02]);
+        packet.extend([0, 10, 0x01, 0x80]);
+        assert_eq!(meter_values(&packet).collect::<Vec<_>>(), [(10, 384)]);
+        packet[15] = 3;
+        assert_eq!(meter_values(&packet).count(), 0);
     }
 
     #[test]

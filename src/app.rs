@@ -2,7 +2,8 @@
 
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use eframe::egui::{self, Align2, Color32, FontId, Rect, RichText, Sense, Stroke, TextureOptions};
+use eframe::egui::{self, Align, Align2, Color32, FontId, Layout, Rect, RichText, Sense, Stroke, TextureOptions};
+use egui_extras::{Column, TableBuilder};
 
 use crate::audio;
 use crate::auto::CONTINENTS;
@@ -10,7 +11,8 @@ use crate::band::Proto;
 use crate::config::Config;
 use crate::log::{self, Entry};
 use crate::slot::hhmmss;
-use crate::station::{self, Command, Handle};
+use crate::station::{self, Command, Handle, Line};
+use crate::style::{Kind, KINDS};
 use crate::waterfall::MAX_HZ;
 use crate::{clock, seq};
 
@@ -23,6 +25,7 @@ pub struct App {
     texture: Option<egui::TextureHandle>,
     show_filters: bool,
     show_log: bool,
+    show_colors: bool,
     /// The log window's contents, and the log version they were read at.
     log: Option<(u64, Vec<Entry>)>,
     search: String,
@@ -39,6 +42,7 @@ impl App {
             texture: None,
             show_filters: false,
             show_log: false,
+            show_colors: false,
             log: None,
             search: String::new(),
         }
@@ -68,7 +72,7 @@ impl App {
             ui.separator();
             match view.radio.tx_slice() {
                 Some(s) => ui.label(RichText::new(format!("{:.4} MHz {}", s.mhz, s.mode)).monospace()),
-                None => ui.colored_label(Color32::LIGHT_RED, if view.radio.connected { "no TX slice" } else { "radio not connected" }),
+                None => ui.colored_label(Color32::LIGHT_RED, if view.radio.connected { "No TX Slice" } else { "Radio Not Connected" }),
             };
         });
         ui.horizontal(|ui| {
@@ -120,15 +124,15 @@ impl App {
             } else {
                 ui.add(egui::DragValue::new(&mut draft.tx_hz).clamp_range(200.0..=3000.0).speed(5.0));
             }
-            ui.checkbox(&mut draft.auto_tx, "find clear spot");
-            ui.label("Audio level");
+            ui.checkbox(&mut draft.auto_tx, "Find Clear Spot");
+            ui.label("Audio Level");
             ui.add(egui::Slider::new(&mut draft.level, 0.05..=1.0).show_value(true));
-            ui.label("Watchdog min");
+            ui.label("Watchdog Minutes");
             ui.add(egui::DragValue::new(&mut draft.watchdog_min).clamp_range(1..=15));
         });
         ui.horizontal(|ui| {
-            ui.label("CQ to");
-            let r = ui.add(egui::TextEdit::singleline(&mut draft.cq_to).char_limit(4).hint_text("any").desired_width(40.0));
+            ui.label("CQ To");
+            let r = ui.add(egui::TextEdit::singleline(&mut draft.cq_to).char_limit(4).hint_text("Any").desired_width(40.0));
             editing |= r.has_focus();
             ui.separator();
             let (mut cq, mut call) = (view.auto_cq, view.auto_call);
@@ -138,25 +142,39 @@ impl App {
             }
             ui.toggle_value(&mut self.show_filters, "Settings");
             ui.toggle_value(&mut self.show_log, "Log");
+            ui.toggle_value(&mut self.show_colors, "Colors");
             let mut hopping = view.hop_in.is_some();
-            if ui.toggle_value(&mut hopping, "Band hop").changed() {
+            if ui.toggle_value(&mut hopping, "Band Hop").changed() {
                 self.station.send(Command::Hop(hopping));
             }
             if view.hop_in.is_some() && draft.hop_bands.is_empty() {
-                ui.colored_label(Color32::LIGHT_RED, "tick the bands to hop between in Settings");
+                ui.colored_label(Color32::LIGHT_RED, "Tick The Bands To Hop Between In Settings");
             } else if let Some(s) = view.hop_in {
-                ui.weak(format!("next hop {}:{:02}", s / 60, s % 60));
+                ui.weak(format!("Next Hop {}:{:02}", s / 60, s % 60));
             }
             if let Some(s) = view.watchdog_in {
-                ui.weak(format!("| watchdog {}:{:02}", s / 60, s % 60));
+                ui.weak(format!("| Watchdog {}:{:02}", s / 60, s % 60));
             }
+        });
+        ui.horizontal(|ui| {
+            let over = view.swr.is_some_and(|s| s > draft.swr_limit);
+            ui.label(if view.on_air { "Power" } else { "Last Power" });
+            let watts = view.power.unwrap_or(0.0);
+            let text = view.power.map_or("-".to_string(), |w| format!("{w:.0} W"));
+            ui.add(egui::ProgressBar::new(watts / 100.0).desired_width(140.0).text(text));
+            ui.label(if view.on_air { "SWR" } else { "Last SWR" });
+            let swr = RichText::new(view.swr.map_or("-".to_string(), |s| format!("{s:.1}"))).monospace().strong();
+            ui.label(if over { swr.color(Color32::LIGHT_RED) } else { swr });
+            ui.separator();
+            ui.checkbox(&mut draft.swr_guard, "Stop Transmitting If SWR Is Over");
+            ui.add_enabled(draft.swr_guard, egui::DragValue::new(&mut draft.swr_limit).clamp_range(1.2..=10.0).speed(0.05).fixed_decimals(1));
         });
         if !view.queue.is_empty() {
             ui.horizontal_wrapped(|ui| {
                 ui.label("Waiting:");
                 for (call, manual) in &view.queue {
                     let name = if *manual { RichText::new(call).strong() } else { RichText::new(call) };
-                    if ui.button(name).on_hover_text("Click to remove").clicked() {
+                    if ui.button(name).on_hover_text("Click To Remove").clicked() {
                         self.station.send(Command::Unqueue(call.clone()));
                     }
                 }
@@ -164,24 +182,24 @@ impl App {
         }
         match (&view.next_tx, view.on_air) {
             (Some(m), on_air) => {
-                let (fill, label) = if on_air { (Color32::from_rgb(160, 40, 30), "TRANSMITTING") } else { (Color32::from_rgb(120, 90, 20), "TX enabled") };
+                let (fill, label) = if on_air { (Color32::from_rgb(160, 40, 30), "Transmitting") } else { (Color32::from_rgb(120, 90, 20), "TX Enabled") };
                 egui::Frame::none().fill(fill).inner_margin(4.0).show(ui, |ui| {
                     ui.set_width(ui.available_width());
                     ui.label(RichText::new(format!("{label}:  {m}")).strong().color(Color32::WHITE));
                 });
             }
             (None, true) => {
-                ui.colored_label(Color32::LIGHT_RED, "Finishing transmission");
+                ui.colored_label(Color32::LIGHT_RED, "Finishing Transmission");
             }
             (None, false) => {
-                ui.weak("Transmit off. Double-click a station to answer it, right-click for more.");
+                ui.weak("Transmit Off").on_hover_text("Double-click a station to answer it, right-click for more.");
             }
         }
         if let Some(e) = view.error.as_ref().or(view.radio.error.as_ref()) {
             ui.colored_label(Color32::LIGHT_RED, e);
         }
         if view.silent {
-            ui.colored_label(Color32::LIGHT_RED, "No audio arriving. Is SmartSDR DAX running?");
+            ui.colored_label(Color32::LIGHT_RED, "No Audio Arriving. Is SmartSDR DAX Running?");
         }
         if let Some(warning) = clock::warning(view.ntp, view.median_dt) {
             egui::Frame::none().fill(Color32::from_rgb(140, 40, 30)).inner_margin(6.0).show(ui, |ui| {
@@ -189,9 +207,9 @@ impl App {
                 ui.label(RichText::new(warning).strong().color(Color32::WHITE));
             });
         }
-        let ntp = view.ntp.map_or("no NTP answer".into(), |o| format!("NTP {o:+.2} s"));
+        let ntp = view.ntp.map_or("No NTP Answer".into(), |o| format!("NTP {o:+.2} s"));
         let dt = view.median_dt.map_or("-".into(), |d| format!("{d:+.2} s"));
-        ui.weak(format!("{}  |  clock: {ntp}, median DT {dt}  |  {} call/band pairs logged", view.status, view.log_count))
+        ui.weak(format!("{}  |  Clock: {ntp}, Median DT {dt}  |  Call/Band Pairs Logged: {}", view.status, view.log_count))
             .on_hover_text(view.log_path.display().to_string());
         drop(view);
         if !editing {
@@ -211,15 +229,15 @@ impl App {
         let mut editing = false;
         egui::Window::new("Settings").open(&mut self.show_filters).resizable(false).show(ctx, |ui| {
             let f = &mut draft.filter;
-            ui.label(RichText::new("Auto Call answers a CQ only if").strong());
+            ui.label(RichText::new("Auto Call Answers A CQ Only If").strong());
             ui.horizontal(|ui| {
-                ui.label("it is at least");
+                ui.label("It Is At Least");
                 ui.add(egui::DragValue::new(&mut f.min_snr).clamp_range(-26..=20).suffix(" dB"));
-                ui.label("and not worked on this band");
+                ui.label("And Not Worked On This Band");
             });
-            ui.checkbox(&mut f.only_new_call, "never worked on any band");
-            ui.add_enabled(has_cty, egui::Checkbox::new(&mut f.only_new_entity, "from a new DXCC entity"));
-            ui.checkbox(&mut f.only_new_grid, "in a new grid on this band");
+            ui.checkbox(&mut f.only_new_call, "Never Worked On Any Band");
+            ui.add_enabled(has_cty, egui::Checkbox::new(&mut f.only_new_entity, "From A New DXCC Entity"));
+            ui.checkbox(&mut f.only_new_grid, "In A New Grid On This Band");
             ui.add_enabled_ui(has_cty, |ui| {
                 ui.horizontal(|ui| {
                     for (i, name) in CONTINENTS.iter().enumerate() {
@@ -231,20 +249,20 @@ impl App {
                 });
             });
             if !has_cty {
-                ui.colored_label(Color32::LIGHT_RED, "cty.dat not found: no DXCC or continent filtering");
+                ui.colored_label(Color32::LIGHT_RED, "cty.dat Not Found: No DXCC Or Continent Filtering");
             }
             ui.horizontal(|ui| {
-                ui.label("Never work");
+                ui.label("Never Work");
                 let r = ui.add(egui::TextEdit::singleline(&mut f.ignore).hint_text("K1ABC, UA*").desired_width(220.0));
                 editing |= r.has_focus();
             });
             ui.horizontal(|ui| {
-                ui.label("Give up after");
+                ui.label("Give Up After");
                 ui.add(egui::DragValue::new(&mut f.retries).clamp_range(2..=20));
-                ui.label("tries with no reply");
+                ui.label("Tries With No Reply");
             });
             ui.separator();
-            ui.label(RichText::new("Band hopping (retunes the transmit slice)").strong());
+            ui.label(RichText::new("Band Hopping (Retunes The Transmit Slice)").strong());
             ui.horizontal_wrapped(|ui| {
                 ui.set_max_width(320.0);
                 for (band, _) in draft.proto.dials() {
@@ -261,31 +279,59 @@ impl App {
                 }
             });
             ui.horizontal(|ui| {
-                ui.label("Stay on each for");
+                ui.label("Stay On Each For");
                 ui.add(egui::DragValue::new(&mut draft.hop_min).clamp_range(1..=60).suffix(" min"));
             });
-            ui.weak("Tick only bands your antenna can take.");
+            ui.weak("Tick Only Bands Your Antenna Can Take");
             ui.separator();
             ui.label(RichText::new("GridTracker2 (WSJT-X UDP)").strong());
             ui.horizontal(|ui| {
-                ui.checkbox(&mut draft.udp_on, "send to");
+                ui.checkbox(&mut draft.udp_on, "Send To");
                 let r = ui.add(egui::TextEdit::singleline(&mut draft.udp_server).desired_width(160.0));
                 editing |= r.has_focus();
             });
-            ui.add_enabled(draft.udp_on, egui::Checkbox::new(&mut draft.udp_accept, "a click there may start a reply (transmits)"));
+            ui.add_enabled(draft.udp_on, egui::Checkbox::new(&mut draft.udp_accept, "A Click There May Start A Reply (Transmits)"));
             if let Some(e) = &udp_error {
                 ui.colored_label(Color32::LIGHT_RED, e);
             }
             ui.separator();
             ui.label(RichText::new("PSK Reporter").strong());
-            ui.checkbox(&mut draft.psk_on, "publish what I hear, under my call and grid");
+            ui.checkbox(&mut draft.psk_on, "Publish What I Hear, Under My Call And Grid");
             if draft.psk_on {
-                ui.weak(format!("{psk_waiting} stations waiting; sent every 5 minutes"));
+                ui.weak(format!("Stations Waiting: {psk_waiting} (Sent Every 5 Minutes)"));
             }
         });
         if !editing {
             self.apply();
         }
+    }
+
+    fn colors_window(&mut self, ctx: &egui::Context) {
+        let styles = &mut self.draft.styles;
+        egui::Window::new("Colors").open(&mut self.show_colors).resizable(false).show(ctx, |ui| {
+            egui::Grid::new("styles").num_columns(4).spacing([16.0, 6.0]).show(ui, |ui| {
+                for heading in ["Kind", "Color", "Use Color", "Show Tag"] {
+                    ui.strong(heading);
+                }
+                ui.end_row();
+                for kind in KINDS {
+                    let style = styles.get_mut(kind);
+                    ui.label(kind.label());
+                    ui.color_edit_button_srgb(&mut style.color);
+                    ui.checkbox(&mut style.colored, "");
+                    if kind.has_tag() {
+                        ui.checkbox(&mut style.tagged, "");
+                    } else {
+                        ui.label("");
+                    }
+                    ui.end_row();
+                }
+            });
+            if ui.button("Reset To Defaults").clicked() {
+                *styles = Default::default();
+            }
+        });
+        self.apply();
     }
 
     fn waterfall_panel(&mut self, ui: &mut egui::Ui) {
@@ -343,7 +389,7 @@ impl App {
         let me = &self.config.my_call;
         match &view.partner {
             Some(call) => ui.label(RichText::new(format!("Working {call}")).strong()),
-            None => ui.label(RichText::new("This contact").strong()),
+            None => ui.label(RichText::new("This Contact").strong()),
         };
         ui.separator();
         let mut rows: Vec<_> = view
@@ -384,14 +430,14 @@ impl App {
         let Some((_, entries)) = &self.log else { return };
         let search = &mut self.search;
         egui::Window::new("Log").open(&mut self.show_log).default_size([520.0, 420.0]).show(ctx, |ui| {
-            ui.add(egui::TextEdit::singleline(search).hint_text("search call, grid, band or date"));
+            ui.add(egui::TextEdit::singleline(search).hint_text("Search Call, Grid, Band Or Date"));
             let wanted = search.trim().to_ascii_uppercase();
             let shown: Vec<&Entry> = entries
                 .iter()
                 .filter(|e| wanted.is_empty() || [&e.call, &e.grid, &e.band, &e.date].iter().any(|f| f.to_ascii_uppercase().contains(&wanted)))
                 .collect();
             let row = |e: [&str; 8]| format!("{:<10} {:<5} {:<11} {:<4} {:<4} {:<6} {:>3} {:>3}", e[0], e[1], e[2], e[3], e[4], e[5], e[6], e[7]);
-            ui.weak(format!("{} of {} contacts, newest first", shown.len(), entries.len()));
+            ui.weak(format!("Showing {} Of {} Contacts, Newest First", shown.len(), entries.len()));
             ui.monospace(row(["Date", "UTC", "Call", "Band", "Mode", "Grid", "Snt", "Rcv"]));
             let height = ui.text_style_height(&egui::TextStyle::Monospace);
             egui::ScrollArea::vertical().auto_shrink([false, false]).show_rows(ui, height, shown.len(), |ui, rows| {
@@ -403,69 +449,133 @@ impl App {
     }
 
     fn decode_list(&mut self, ui: &mut egui::Ui) {
-        ui.label(RichText::new(format!("{:<8}  {:>3}  {:>4}  {:>4}  Message", "UTC", "dB", "DT", "Hz")).monospace().strong());
-        ui.separator();
-        let height = ui.text_style_height(&egui::TextStyle::Monospace);
+        const HEADINGS: [&str; 7] = ["UTC", "dB", "DT", "Hz", "Message", "Country", "Info"];
         let view = self.station.view.lock().unwrap();
         let mut action: Option<Command> = None;
         let mut ignore: Option<String> = None;
-        let me = &self.config.my_call;
-        egui::ScrollArea::vertical().auto_shrink([false, false]).stick_to_bottom(true).show_rows(ui, height, view.lines.len(), |ui, rows| {
-            for line in view.lines.range(rows) {
-                let head = if line.ours {
-                    format!("{}   TX        {:>4.0}", hhmmss(line.start_ms / 1000), line.freq)
-                } else {
-                    format!("{}  {:>3.0}  {:>4.1}  {:>4.0}", hhmmss(line.start_ms / 1000), line.snr, line.dt, line.freq)
-                };
-                let b4 = match (line.tags.worked, line.tags.alert()) {
-                    (true, _) => "   (worked)".to_string(),
-                    (false, alert) if !line.ours => {
-                        let entity = line.tags.entity.as_deref().unwrap_or("");
-                        format!("   {entity}{}", alert.map_or(String::new(), |a| format!("  [{a}]")))
+        let me = self.config.my_call.as_str();
+        let partner = view.partner.as_deref();
+        let styles = &self.config.styles;
+
+        // A break is drawn wherever a new period starts.
+        let mut rows: Vec<Row> = Vec::with_capacity(view.lines.len() + 200);
+        let mut period = None;
+        for line in &view.lines {
+            if period.replace(line.start_ms) != Some(line.start_ms) {
+                rows.push(Row::Break(line.start_ms, line.band));
+            }
+            rows.push(Row::Line(line));
+        }
+
+        let height = ui.text_style_height(&egui::TextStyle::Monospace) + 3.0;
+        // No gaps, so that a row's color runs right across.
+        ui.spacing_mut().item_spacing.x = 0.0;
+        TableBuilder::new(ui)
+            .auto_shrink([false, false])
+            .stick_to_bottom(true)
+            .sense(Sense::click())
+            .column(Column::exact(72.0))
+            .column(Column::exact(36.0))
+            .column(Column::exact(42.0))
+            .column(Column::exact(46.0))
+            .column(Column::initial(230.0).at_least(150.0).resizable(true).clip(true))
+            .column(Column::initial(130.0).at_least(60.0).resizable(true).clip(true))
+            .column(Column::remainder().clip(true))
+            .header(height, |mut header| {
+                for name in HEADINGS {
+                    header.col(|ui| {
+                        ui.add_space(4.0);
+                        ui.strong(name);
+                    });
+                }
+            })
+            .body(|body| {
+                body.rows(height, rows.len(), |mut row| {
+                    let line = match rows[row.index()] {
+                        Row::Break(start_ms, band) => {
+                            let label = format!("{} UTC  {}", hhmmss(start_ms / 1000), band.unwrap_or(""));
+                            for column in 0..HEADINGS.len() {
+                                row.col(|ui| {
+                                    let area = ui.max_rect();
+                                    ui.painter().hline(area.x_range(), area.center().y, Stroke::new(1.0_f32, Color32::from_gray(90)));
+                                    if column == 4 {
+                                        ui.label(RichText::new(format!(" {label} ")).monospace().color(Color32::from_gray(200)).background_color(ui.visuals().panel_fill));
+                                    }
+                                });
+                            }
+                            return;
+                        }
+                        Row::Line(line) => line,
+                    };
+                    let kinds = kinds_of(line, me, partner);
+                    let (fill, tags) = styles.apply(&kinds);
+                    let fill = fill.map(|[r, g, b]| Color32::from_rgb(r, g, b));
+                    let current = kinds.contains(&Kind::CurrentQso);
+                    let ink = match () {
+                        _ if kinds.contains(&Kind::Worked) && !current => Color32::from_gray(150),
+                        _ if fill.is_some() => Color32::WHITE,
+                        _ => Color32::from_gray(210),
+                    };
+                    let (db, dt) = if line.ours { ("TX".to_string(), String::new()) } else { (format!("{:.0}", line.snr), format!("{:.1}", line.dt)) };
+                    let country = if line.ours { "" } else { line.tags.entity.as_deref().unwrap_or("") };
+                    let cells = [
+                        (hhmmss(line.start_ms / 1000), false),
+                        (db, true),
+                        (dt, true),
+                        (format!("{:.0}", line.freq), true),
+                        (line.text.clone(), false),
+                        (country.to_string(), false),
+                        (tags, false),
+                    ];
+                    for (column, (text, number)) in cells.into_iter().enumerate() {
+                        row.col(|ui| {
+                            let area = ui.max_rect();
+                            if let Some(fill) = fill {
+                                ui.painter().rect_filled(area, 0.0, fill);
+                            }
+                            // A bright edge groups the rows of the present QSO.
+                            if current && column == 0 {
+                                ui.painter().rect_filled(Rect::from_min_size(area.min, egui::vec2(4.0, area.height())), 0.0, Color32::from_rgb(90, 240, 255));
+                            }
+                            let mut text = RichText::new(text).color(ink);
+                            if column != 5 && column != 6 {
+                                text = text.monospace();
+                            }
+                            if current && column == 4 {
+                                text = text.strong();
+                            }
+                            let layout = if number { Layout::right_to_left(Align::Center) } else { Layout::left_to_right(Align::Center) };
+                            ui.with_layout(layout, |ui| {
+                                ui.add_space(6.0);
+                                ui.add(egui::Label::new(text).selectable(false).wrap(false));
+                            });
+                        });
                     }
-                    _ => String::new(),
-                };
-                let mut text = RichText::new(format!("{head}  {}{b4}", line.text)).monospace();
-                if line.ours {
-                    text = text.color(Color32::from_rgb(250, 215, 80));
-                } else if !me.is_empty() && line.text.split(' ').next() == Some(me) {
-                    text = text.color(Color32::from_rgb(255, 120, 100)).strong();
-                } else if line.tags.worked {
-                    text = text.weak();
-                } else if line.tags.alert().is_some() {
-                    text = text.color(Color32::from_rgb(120, 200, 255)).strong();
-                } else if line.text.starts_with("CQ ") {
-                    text = text.color(Color32::from_rgb(120, 225, 150));
-                }
-                // Alternate periods are shaded so they are easy to tell apart.
-                if (line.start_ms / self.config.proto.period_ms()) % 2 == 1 {
-                    text = text.background_color(ui.visuals().faint_bg_color);
-                }
-                let row = ui.add(egui::Label::new(text).sense(Sense::click()));
-                if line.ours {
-                    continue;
-                }
-                if row.double_clicked() {
-                    action = Some(Command::Answer(line.clone()));
-                }
-                row.context_menu(|ui| {
-                    if ui.button("Answer now").clicked() {
+                    if line.ours {
+                        return;
+                    }
+                    let response = row.response();
+                    if response.double_clicked() {
                         action = Some(Command::Answer(line.clone()));
-                        ui.close_menu();
                     }
-                    if ui.button("Work next").clicked() {
-                        action = Some(Command::Queue(line.clone()));
-                        ui.close_menu();
-                    }
-                    if let Some(p) = seq::parse(&line.text) {
-                        if ui.button(format!("Never work {}", p.from)).clicked() {
-                            ignore = Some(p.from);
+                    response.context_menu(|ui| {
+                        if ui.button("Answer Now").clicked() {
+                            action = Some(Command::Answer(line.clone()));
                             ui.close_menu();
                         }
-                    }
+                        if ui.button("Work Next").clicked() {
+                            action = Some(Command::Queue(line.clone()));
+                            ui.close_menu();
+                        }
+                        if let Some(p) = seq::parse(&line.text) {
+                            if ui.button(format!("Never Work {}", p.from)).clicked() {
+                                ignore = Some(p.from);
+                                ui.close_menu();
+                            }
+                        }
+                    });
                 });
-            }
-        });
+            });
         drop(view);
         if let Some(command) = action {
             self.station.send(command);
@@ -474,6 +584,66 @@ impl App {
             self.draft.filter.ignore = format!("{} {call}", self.draft.filter.ignore).trim().to_string();
             self.apply();
         }
+    }
+}
+
+enum Row<'a> {
+    Break(u64, Option<&'static str>),
+    Line(&'a Line),
+}
+
+/// Everything a row of the activity list is, for its color and tags.
+fn kinds_of(line: &Line, me: &str, partner: Option<&str>) -> Vec<Kind> {
+    let mut kinds = Vec::new();
+    if line.ours {
+        kinds.push(Kind::MyTx);
+        if partner.is_some_and(|p| line.text.split(' ').any(|w| w.trim_matches(['<', '>']) == p)) {
+            kinds.push(Kind::CurrentQso);
+        }
+        return kinds;
+    }
+    let Some(p) = seq::parse(&line.text) else { return kinds };
+    if partner == Some(p.from.as_str()) {
+        kinds.push(Kind::CurrentQso);
+    }
+    if !me.is_empty() && p.to.as_deref() == Some(me) {
+        kinds.push(Kind::CallingMe);
+    }
+    if p.to.is_none() {
+        kinds.push(Kind::Cq);
+    }
+    let tags = &line.tags;
+    if tags.worked {
+        kinds.push(Kind::Worked);
+        return kinds;
+    }
+    for (is, kind) in [
+        (tags.new_entity, Kind::NewDxcc),
+        (tags.new_entity_band && !tags.new_entity, Kind::NewBandDxcc),
+        (tags.new_grid, Kind::NewGrid),
+        (tags.new_call, Kind::NewCall),
+    ] {
+        if is {
+            kinds.push(kind);
+        }
+    }
+    kinds
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::auto::Tags;
+
+    #[test]
+    fn marks_the_rows_of_the_present_qso() {
+        let line = |text: &str, ours| Line { start_ms: 0, snr: 0.0, dt: 0.0, freq: 0.0, text: text.into(), tags: Tags::default(), ours, band: None };
+        let of = |text, ours| kinds_of(&line(text, ours), "K1ABC", Some("W9XYZ"));
+        assert_eq!(of("K1ABC W9XYZ -05", false), [Kind::CurrentQso, Kind::CallingMe]);
+        assert_eq!(of("W9XYZ K1ABC R-07", true), [Kind::MyTx, Kind::CurrentQso]);
+        assert_eq!(of("N0AAA W9XYZ 73", false), [Kind::CurrentQso]);
+        assert_eq!(of("CQ N0AAA DM79", false), [Kind::Cq]);
+        assert_eq!(of("CQ K1ABC FN42", true), [Kind::MyTx]);
     }
 }
 
@@ -489,13 +659,14 @@ impl eframe::App for App {
         }
         self.filters_window(ctx);
         self.log_window(ctx);
+        self.colors_window(ctx);
         egui::TopBottomPanel::top("top").show(ctx, |ui| self.top_bar(ui));
         egui::TopBottomPanel::top("waterfall")
             .resizable(true)
             .default_height(240.0)
             .min_height(100.0)
             .show(ctx, |ui| self.waterfall_panel(ui));
-        egui::SidePanel::right("contact").default_width(330.0).min_width(220.0).show(ctx, |ui| self.contact_panel(ui));
+        egui::SidePanel::right("contact").default_width(310.0).min_width(220.0).show(ctx, |ui| self.contact_panel(ui));
         egui::CentralPanel::default().show(ctx, |ui| self.decode_list(ui));
         // Keep the UTC clock moving even without audio.
         ctx.request_repaint_after(Duration::from_millis(200));
@@ -509,7 +680,7 @@ impl eframe::App for App {
 pub fn run() -> eframe::Result<()> {
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
-            .with_inner_size([1100.0, 780.0])
+            .with_inner_size([1360.0, 860.0])
             .with_min_inner_size([820.0, 560.0])
             .with_title("wsjtz-rs"),
         ..Default::default()

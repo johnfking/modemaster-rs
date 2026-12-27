@@ -5,6 +5,7 @@ edition = "2024"
 
 [dependencies]
 cpal = "0.15"
+egui_extras = "0.27"
 eframe = { version = "0.27", default-features = false, features = ["glow", "default_fonts", "persistence"] }
 hound = "3.5.1"
 mfsk-core = "0.18.0"

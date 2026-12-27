@@ -32,6 +32,12 @@ const NTP_EVERY: Duration = Duration::from_secs(600);
 const MAX_LINES: usize = 2000;
 /// How long the radio takes to report a new frequency after a band hop.
 const RETUNE_GRACE: Duration = Duration::from_secs(5);
+/// Readings just after keying are not trusted.
+const SWR_SETTLE: Duration = Duration::from_millis(500);
+/// How long transmitting may go on with no reading, when the SWR limit is on.
+const METER_WAIT: Duration = Duration::from_secs(3);
+/// Below this many watts the SWR reading means nothing.
+const SWR_MIN_POWER: f32 = 0.5;
 /// Decodes considered for the DT check.
 const DT_WINDOW: usize = 40;
 
@@ -46,6 +52,7 @@ pub struct Line {
     pub tags: Tags,
     /// Something we sent.
     pub ours: bool,
+    pub band: Option<&'static str>,
 }
 
 #[derive(Default)]
@@ -78,6 +85,9 @@ pub struct View {
     pub partner: Option<String>,
     /// Changes whenever a contact is logged.
     pub log_version: u64,
+    /// Highest power and SWR of the present or last transmission.
+    pub power: Option<f32>,
+    pub swr: Option<f32>,
     pub udp_error: Option<String>,
     /// Spots waiting to go to PSK Reporter.
     pub psk_waiting: usize,
@@ -217,6 +227,7 @@ fn decoder_thread(slots: Receiver<(Proto, Slot, String)>, results: Sender<Input>
                     text: r.decoded.text.trim().to_string(),
                     tags: Tags::default(),
                     ours: false,
+                    band: None,
                 })
                 .collect();
             lines.sort_by(|a, b| a.freq.total_cmp(&b.freq));
@@ -250,6 +261,11 @@ struct Station {
     band: Option<&'static str>,
     /// A band change waiting for the transmitter to unkey.
     tune_to: Option<(&'static str, f64)>,
+    keyed_since: Option<Instant>,
+    /// Readings over the SWR limit in a row, and the last one counted.
+    high_swr: (u32, Option<Instant>),
+    peak_power: Option<f32>,
+    peak_swr: Option<f32>,
     /// The dial frequency the waterfall was last marked for.
     marked_mhz: Option<f64>,
     /// The transmit tone in use.
@@ -302,6 +318,10 @@ impl Station {
             retuned: None,
             band: None,
             tune_to: None,
+            keyed_since: None,
+            high_swr: (0, None),
+            peak_power: None,
+            peak_swr: None,
             marked_mhz: None,
             tx_hz,
             occupied: [None, None],
@@ -653,6 +673,48 @@ impl Station {
         }
     }
 
+    /// Watch power and SWR while keyed, and stop if the SWR is too high or unknown.
+    fn guard_swr(&mut self) {
+        if !self.transmitter.on_air() {
+            self.keyed_since = None;
+            return;
+        }
+        if self.keyed_since.is_none() {
+            self.keyed_since = Some(Instant::now());
+            self.high_swr = (0, None);
+            (self.peak_power, self.peak_swr) = (None, None);
+        }
+        let Some(since) = self.keyed_since else { return };
+        let meters = self.radio.state().meters;
+        let power = meters.power.filter(|(_, at)| *at > since).map(|p| p.0);
+        let swr = meters.swr.filter(|(_, at)| *at > since);
+        let mut trip = None;
+        if since.elapsed() >= SWR_SETTLE {
+            let watts = meters.power.map_or(0.0, |p| p.0);
+            if let Some(w) = power {
+                self.peak_power = Some(self.peak_power.map_or(w, |p| p.max(w)));
+            }
+            if let Some((value, at)) = swr.filter(|_| watts >= SWR_MIN_POWER) {
+                self.peak_swr = Some(self.peak_swr.map_or(value, |p| p.max(value)));
+                // Two readings in a row, so one glitch does not stop us.
+                if self.high_swr.1 != Some(at) {
+                    let count = if value > self.config.swr_limit { self.high_swr.0 + 1 } else { 0 };
+                    self.high_swr = (count, Some(at));
+                    if count >= 2 {
+                        trip = Some(format!("SWR {value:.1} is over your limit of {:.1}: transmit stopped", self.config.swr_limit));
+                    }
+                }
+            }
+        }
+        if power.is_none() && swr.is_none() && since.elapsed() > METER_WAIT {
+            trip = Some("No power or SWR reading from the radio: transmit stopped. The SWR limit can be turned off in Settings.".into());
+        }
+        if let Some(why) = trip.filter(|_| self.config.swr_guard) {
+            self.halt(Some(why.clone()));
+            self.view.lock().unwrap().error = Some(why);
+        }
+    }
+
     /// On the old mode's usual frequency, move to the new mode's on the same band.
     fn follow_mode(&mut self, old: Proto) {
         let Some(now) = self.mhz() else { return };
@@ -739,14 +801,16 @@ impl Station {
                     };
                     line.tags = log.tags(&p.from, grid, band);
                 }
+
                 Some((p, line.snr.round() as i32))
             })
             .collect();
+        lines.iter_mut().for_each(|l| l.band = band);
         let heard = lines.clone();
         self.publish(&heard);
         {
             let mut view = self.view.lock().unwrap();
-            view.status = format!("{} decodes at {} in {:.1} s", lines.len(), hhmmss(start_ms / 1000), took.as_secs_f32());
+            view.status = format!("Decodes: {} at {} ({:.1} s)", lines.len(), hhmmss(start_ms / 1000), took.as_secs_f32());
             view.lines.extend(lines);
             while view.lines.len() > MAX_LINES {
                 view.lines.pop_front();
@@ -838,6 +902,7 @@ impl Station {
             }
         }
         self.start_transmission();
+        self.guard_swr();
         self.serve_udp();
         if let Some(psk) = &mut self.psk {
             psk.tick();
@@ -858,6 +923,7 @@ impl Station {
         view.hop_in = self.hop_since.map(|t| dwell.saturating_sub(t.elapsed()).as_secs());
         view.watchdog_in = (self.qso.is_some() || self.auto.on()).then(|| watchdog.saturating_sub(self.touched.elapsed()).as_secs());
         view.tx_hz = self.tx_hz;
+        (view.power, view.swr) = (self.peak_power, self.peak_swr);
         view.partner = self.qso.as_ref().filter(|q| q.step != Step::Cq).map(|q| q.partner.call.clone());
         view.log_version = self.logged;
         view.psk_waiting = self.psk.as_ref().map_or(0, Reporter::waiting);
@@ -891,6 +957,7 @@ impl Station {
         samples.drain(..((late.as_secs_f64() * f64::from(tx::TX_RATE)) as usize).min(samples.len()));
         self.transmitter.send(Burst { samples, delay });
         let outcome = qso.sent();
+        let band = self.mhz().and_then(band_for);
         self.view.lock().unwrap().lines.push_back(Line {
             start_ms: period * proto.period_ms(),
             snr: 0.0,
@@ -899,6 +966,7 @@ impl Station {
             text: message,
             tags: Tags::default(),
             ours: true,
+            band,
         });
         if let Some(partner) = &outcome.log {
             self.write_log(partner);
@@ -914,12 +982,12 @@ impl Station {
 mod tests {
     use super::*;
     use crate::auto::Filter;
-    use crate::radio::tests::{fake, wait_ready};
+    use crate::radio::tests::{fake, fake_with_swr, wait_ready};
     use crate::tx::tests::Fake;
     use crate::udp::tests::{halt, kind, reply};
 
     fn heard(period: u64, text: &str) -> Line {
-        Line { start_ms: period * 7_500, snr: -7.0, dt: 0.2, freq: 900.0, text: text.into(), tags: Tags::default(), ours: false }
+        Line { start_ms: period * 7_500, snr: -7.0, dt: 0.2, freq: 900.0, text: text.into(), tags: Tags::default(), ours: false, band: None }
     }
 
     /// Run the station until it has handed audio to the transmitter.
@@ -958,6 +1026,9 @@ mod tests {
             psk_on: false,
             cq_to: String::new(),
             auto_tx: false,
+            swr_guard: true,
+            swr_limit: 2.5,
+            styles: Default::default(),
         }
     }
 
@@ -1062,6 +1133,49 @@ mod tests {
         station.command(Command::Configure(config));
         settle(&mut station, 7.074);
         assert!(commands.try_iter().any(|c| c == "slice tune 0 7.074000"));
+    }
+
+    /// Call CQ on a radio reporting this SWR, and say what happened while keyed.
+    fn key_with_swr(name: &str, swr: Option<f32>, watch: Duration) -> (Station, Vec<String>) {
+        let (address, commands) = fake_with_swr("DIGU", swr);
+        let view = Arc::new(Mutex::new(View::default()));
+        let mut station = Station::new(config(name, address), view, Arc::new(Mutex::new(Waterfall::new())), mpsc::channel().0);
+        let (played_tx, played) = mpsc::channel();
+        station.transmitter = Transmitter::start(station.radio.keyer(), move || Ok(Fake(played_tx)));
+        wait_ready(&station.radio);
+        station.command(Command::Auto { cq: true, call: false });
+        until_transmitting(&mut station, &played);
+        let end = Instant::now() + watch;
+        while Instant::now() < end {
+            station.tick();
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        (station, commands.try_iter().filter(|c| c.starts_with("xmit")).collect())
+    }
+
+    #[test]
+    fn high_swr_stops_transmitting_and_automation() {
+        let (station, keys) = key_with_swr("swr-high", Some(6.0), Duration::from_millis(1500));
+        assert_eq!(keys, ["xmit 1", "xmit 0"]);
+        assert!(!station.auto.cq && station.qso.is_none());
+        let error = station.view.lock().unwrap().error.clone().unwrap();
+        assert!(error.contains("SWR 6.0"), "{error}");
+    }
+
+    #[test]
+    fn good_swr_is_shown_and_left_alone() {
+        let (station, keys) = key_with_swr("swr-good", Some(1.5), Duration::from_millis(1500));
+        assert_eq!(keys, ["xmit 1"]);
+        let view = station.view.lock().unwrap();
+        assert_eq!(view.swr, Some(1.5));
+        assert!((view.power.unwrap() - 39.8).abs() < 0.2);
+    }
+
+    #[test]
+    fn no_meter_reading_stops_transmitting() {
+        let (station, keys) = key_with_swr("swr-none", None, Duration::from_millis(3800));
+        assert_eq!(keys, ["xmit 1", "xmit 0"]);
+        assert!(station.view.lock().unwrap().error.as_deref().is_some_and(|e| e.starts_with("No power or SWR")));
     }
 
     #[test]

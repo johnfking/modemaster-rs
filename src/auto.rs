@@ -34,16 +34,6 @@ impl Tags {
         (!self.worked, self.new_entity, self.new_entity_band, self.new_grid, self.new_call, snr)
     }
 
-    /// The most notable thing about the station, for the decode list.
-    pub fn alert(&self) -> Option<&'static str> {
-        match () {
-            _ if self.worked => None,
-            _ if self.new_entity => Some("NEW DXCC"),
-            _ if self.new_entity_band => Some("DXCC new on band"),
-            _ if self.new_grid => Some("new grid"),
-            _ => None,
-        }
-    }
 }
 
 /// Limits on what Auto Call picks. Stations worked on the band are never picked.
