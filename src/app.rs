@@ -605,37 +605,29 @@ impl App {
             (None, Some((_, call))) => ui.label(format!("Selected: {call}")),
             (None, None) => ui.weak("Click A Station To Select It"),
         };
-        // Three keys share the width of the pane, and grow with it.
+        // The keys keep their size; a wider pane fits more of them to a row.
         ui.spacing_mut().item_spacing = egui::vec2(4.0, 3.0);
-        let width = ((ui.available_width() - 2.0 * 4.0) / 3.0).floor().max(70.0);
-        let size = egui::vec2(width, (width * 0.24).clamp(20.0, 32.0));
-        let font = (width / 8.0).clamp(11.0, 15.0);
-        let key_button = |text: String| egui::Button::new(RichText::new(text).size(font)).min_size(size);
+        let key_button = |text: String| egui::Button::new(RichText::new(text).size(11.5)).min_size(egui::vec2(92.0, 18.0));
         if let Some((line, call)) = &picked {
-            let start = RichText::new(format!("Start Contact With {call}")).size(font).strong();
-            let full = egui::vec2(3.0 * width + 2.0 * 4.0, size.y);
-            if partner.as_ref() != Some(call) && ui.add(egui::Button::new(start).min_size(full)).clicked() {
+            if partner.as_ref() != Some(call) && ui.button(RichText::new(format!("Start Contact With {call}")).strong()).clicked() {
                 self.station.send(Command::Answer(line.clone()));
             }
         }
         let target = partner.is_some() || picked.is_some();
         let line = picked.map(|p| p.0);
-        for (row, keys) in KEYS.chunks(3).enumerate() {
-            ui.horizontal(|ui| {
-                for (i, &(key, label, step)) in keys.iter().enumerate() {
-                    let enabled = target || step == Step::Cq;
-                    let button = key_button(format!("F{} {label}", row * 3 + i + 1));
-                    let pressed = ui.input(|i| i.key_pressed(key));
-                    if ui.add_enabled(enabled, button).clicked() || (enabled && pressed) {
-                        self.station.send(Command::Send(step, line.clone()));
-                    }
+        ui.horizontal_wrapped(|ui| {
+            for (i, &(key, label, step)) in KEYS.iter().enumerate() {
+                let enabled = target || step == Step::Cq;
+                let pressed = ui.input(|i| i.key_pressed(key));
+                if ui.add_enabled(enabled, key_button(format!("F{} {label}", i + 1))).clicked() || (enabled && pressed) {
+                    self.station.send(Command::Send(step, line.clone()));
                 }
-            });
-        }
-        let pressed = ui.input(|i| i.key_pressed(egui::Key::F7));
-        if ui.add_enabled(can_log, key_button("F7 Log QSO".into())).clicked() || (can_log && pressed) {
-            self.station.send(Command::LogNow);
-        }
+            }
+            let pressed = ui.input(|i| i.key_pressed(egui::Key::F7));
+            if ui.add_enabled(can_log, key_button("F7 Log QSO".into())).clicked() || (can_log && pressed) {
+                self.station.send(Command::LogNow);
+            }
+        });
     }
 
     fn contact_panel(&mut self, ui: &mut egui::Ui) {
