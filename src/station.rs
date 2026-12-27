@@ -3,6 +3,7 @@
 
 use std::collections::{HashMap, VecDeque};
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -283,6 +284,10 @@ struct Station {
     waterfall: Arc<Mutex<Waterfall>>,
     slots: Sender<(Proto, Slot, String)>,
     stream: Option<cpal::Stream>,
+    /// Set when the input device goes away, as when DAX is restarted.
+    lost: Arc<AtomicBool>,
+    /// When the input was last opened.
+    opened: Instant,
     chunks: Receiver<Chunk>,
     last_audio: Instant,
     buffer: SlotBuffer,
@@ -363,6 +368,8 @@ impl Station {
             waterfall,
             slots,
             stream: None,
+            lost: Arc::default(),
+            opened: Instant::now(),
             chunks: mpsc::channel().1,
             last_audio: Instant::now(),
             buffer: SlotBuffer::new(proto.period_ms(), proto.decode_at_ms()),
@@ -491,12 +498,42 @@ impl Station {
     fn open_input(&mut self) {
         self.stream = None;
         let (tx, rx) = mpsc::channel();
-        match audio::open(&self.config.input, move |c| drop(tx.send(c)), |e| eprintln!("audio: {e}")) {
+        // A new flag each time, so that the old stream cannot set it.
+        self.lost = Arc::default();
+        self.opened = Instant::now();
+        let lost = self.lost.clone();
+        let failed = move |e| {
+            eprintln!("audio: {e}");
+            lost.store(true, Ordering::SeqCst);
+        };
+        match audio::open(&self.config.input, move |c| drop(tx.send(c)), failed) {
             Ok(s) => self.stream = Some(s),
             Err(e) => self.view.lock().unwrap().error = Some(format!("audio: {e}")),
         }
         self.chunks = rx;
         self.last_audio = Instant::now();
+    }
+
+    /// Reopen audio whose device went away or was not there yet. Waits for the
+    /// transmitter to unkey.
+    fn recover_audio(&mut self) {
+        let missing = self.stream.is_none() || self.lost.load(Ordering::SeqCst);
+        if !missing || self.transmitter.on_air() || self.opened.elapsed() < Duration::from_secs(3) {
+            return;
+        }
+        let heard = self.last_audio;
+        let shown = self.view.lock().unwrap().error.clone();
+        self.open_input();
+        // Opening alone is not hearing: the warning stays until audio arrives.
+        self.last_audio = heard;
+        if self.stream.is_some() {
+            // The output went with the input.
+            self.transmitter = Self::transmitter(&self.radio, &self.config);
+            self.view.lock().unwrap().error = None;
+        } else if shown.is_some() {
+            // Failing again must not paper over why transmitting stopped.
+            self.view.lock().unwrap().error = shown;
+        }
     }
 
     /// Stop transmitting and everything that would start it again.
@@ -1177,6 +1214,7 @@ impl Station {
             }
             changed = true;
         }
+        self.recover_audio();
         if let Some(e) = self.transmitter.error() {
             self.halt(None);
             self.view.lock().unwrap().error = Some(format!("transmit: {e}"));
@@ -1444,6 +1482,18 @@ mod tests {
         station.command(Command::Unqueue("W9XYZ".into()));
         station.command(Command::Drop);
         assert!(station.qso.is_none() && room(&station).is_empty() && !station.running);
+    }
+
+    #[test]
+    fn a_missing_input_is_tried_again() {
+        let (mut station, _played, _commands) = station("recover");
+        let long_ago = Instant::now() - Duration::from_secs(10);
+        station.opened = long_ago;
+        station.tick();
+        assert!(station.opened > long_ago && station.stream.is_none());
+        let tried = station.opened;
+        station.tick();
+        assert_eq!(station.opened, tried, "not again at once");
     }
 
     #[test]
