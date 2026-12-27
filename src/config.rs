@@ -1,0 +1,101 @@
+//! Settings. Anything not yet set is taken from the WSJT-X configuration.
+
+use std::path::PathBuf;
+
+use crate::auto::Filter;
+use crate::band::Proto;
+
+#[derive(Clone, PartialEq)]
+pub struct Config {
+    pub proto: Proto,
+    pub my_call: String,
+    pub my_grid: String,
+    pub radio: String,
+    pub input: String,
+    pub output: String,
+    pub tx_hz: f32,
+    pub level: f32,
+    pub watchdog_min: u32,
+    pub log_path: PathBuf,
+    pub wsjtx_log: Option<PathBuf>,
+    pub cty: Option<PathBuf>,
+    pub filter: Filter,
+    /// Bands to hop between, as names separated by spaces.
+    pub hop_bands: String,
+    pub hop_min: u32,
+    /// Speak the WSJT-X UDP protocol to this `host:port`.
+    pub udp_on: bool,
+    pub udp_server: String,
+    /// Let a click in GridTracker2 start a reply.
+    pub udp_accept: bool,
+    /// Send what we hear to PSK Reporter.
+    pub psk_on: bool,
+}
+
+fn ini_value(ini: &str, key: &str) -> Option<String> {
+    ini.lines()
+        .find_map(|l| l.strip_prefix(key)?.strip_prefix('=').map(|v| v.trim().to_string()))
+        .filter(|v| !v.is_empty())
+}
+
+impl Config {
+    pub fn load(storage: Option<&dyn eframe::Storage>) -> Self {
+        let local = PathBuf::from(std::env::var_os("LOCALAPPDATA").unwrap_or_else(|| ".".into()));
+        let wsjtx = local.join("WSJT-X");
+        let ini = std::fs::read_to_string(wsjtx.join("WSJT-X.ini")).unwrap_or_default();
+        let get = |key: &str, ini_key: &str, default: &str| {
+            storage
+                .and_then(|s| s.get_string(key))
+                .or_else(|| ini_value(&ini, ini_key))
+                .unwrap_or_else(|| default.into())
+        };
+        let number = |key: &str, default: f32| storage.and_then(|s| s.get_string(key)).and_then(|v| v.parse().ok()).unwrap_or(default);
+        let ft4 = storage.and_then(|s| s.get_string("proto")).as_deref() == Some("FT4");
+        Self {
+            proto: if ft4 { Proto::Ft4 } else { Proto::Ft8 },
+            my_call: get("call", "MyCall", ""),
+            my_grid: get("grid", "MyGrid", ""),
+            radio: get("radio", "CATNetworkPort", ""),
+            input: get("input_device", "-", "DAX RX 1"),
+            output: get("output_device", "-", "DAX TX"),
+            tx_hz: number("tx_hz", 1500.0),
+            level: number("level", 0.5),
+            watchdog_min: number("watchdog", 6.0) as u32,
+            log_path: local.join("wsjtz-rs").join("log.adi"),
+            wsjtx_log: Some(wsjtx.join("wsjtx_log.adi")),
+            cty: [wsjtx.join("cty.dat"), r"D:\WSJT\wsjtz\share\wsjtx\cty.dat".into(), r"C:\WSJT\wsjtx\share\wsjtx\cty.dat".into()]
+                .into_iter()
+                .find(|p| p.exists()),
+            filter: Filter::load(|key| storage.and_then(|s| s.get_string(key))),
+            hop_bands: storage.and_then(|s| s.get_string("hop_bands")).unwrap_or_default(),
+            hop_min: number("hop_min", 5.0) as u32,
+            udp_on: get("udp_on", "-", "true") == "true",
+            udp_server: storage.and_then(|s| s.get_string("udp_server")).unwrap_or_else(|| {
+                let host = ini_value(&ini, "UDPServer").unwrap_or_else(|| "127.0.0.1".into());
+                format!("{host}:{}", ini_value(&ini, "UDPServerPort").unwrap_or_else(|| "2237".into()))
+            }),
+            udp_accept: get("udp_accept", "AcceptUDPRequests", "false") == "true",
+            // Publishing is only ever turned on by the operator here.
+            psk_on: get("psk_on", "-", "false") == "true",
+        }
+    }
+
+    pub fn save(&self, storage: &mut dyn eframe::Storage) {
+        storage.set_string("proto", self.proto.label().into());
+        storage.set_string("call", self.my_call.clone());
+        storage.set_string("grid", self.my_grid.clone());
+        storage.set_string("radio", self.radio.clone());
+        storage.set_string("input_device", self.input.clone());
+        storage.set_string("output_device", self.output.clone());
+        storage.set_string("tx_hz", self.tx_hz.to_string());
+        storage.set_string("level", self.level.to_string());
+        storage.set_string("watchdog", self.watchdog_min.to_string());
+        self.filter.save(|key, value| storage.set_string(key, value));
+        storage.set_string("hop_bands", self.hop_bands.clone());
+        storage.set_string("hop_min", self.hop_min.to_string());
+        storage.set_string("udp_on", self.udp_on.to_string());
+        storage.set_string("udp_server", self.udp_server.clone());
+        storage.set_string("udp_accept", self.udp_accept.to_string());
+        storage.set_string("psk_on", self.psk_on.to_string());
+    }
+}

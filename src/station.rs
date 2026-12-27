@@ -1,0 +1,1017 @@
+//! The running station, on its own thread so that timing does not depend on the
+//! window being redrawn. The window sends [`Command`]s and reads the [`View`].
+
+use std::collections::VecDeque;
+use std::path::PathBuf;
+use std::sync::mpsc::{self, Receiver, Sender};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+use eframe::egui;
+use mfsk_core::decoder::ApMode;
+use mfsk_core::prelude::*;
+
+use crate::audio::{self, Chunk};
+use crate::auto::{is_calling, Auto, Tags};
+use crate::band::Proto;
+use crate::config::Config;
+use crate::cty::Cty;
+use crate::psk::{self, Reporter, Spot};
+use crate::log::{band_for, Contact, Logbook};
+use crate::radio::{self, Radio};
+use crate::seq::{self, Parsed, Partner, Qso, Step};
+use crate::slot::{hhmmss, Slot, SlotBuffer};
+use crate::tx::{self, Burst, Card, Transmitter};
+use crate::udp::{self, Udp};
+use crate::waterfall::Waterfall;
+use crate::{clock, log};
+
+const NTP_SERVER: &str = "pool.ntp.org";
+const NTP_EVERY: Duration = Duration::from_secs(600);
+const MAX_LINES: usize = 2000;
+/// How long the radio takes to report a new frequency after a band hop.
+const RETUNE_GRACE: Duration = Duration::from_secs(5);
+/// Decodes considered for the DT check.
+const DT_WINDOW: usize = 40;
+
+#[derive(Clone)]
+pub struct Line {
+    pub start_ms: u64,
+    pub snr: f32,
+    pub dt: f32,
+    pub freq: f32,
+    pub text: String,
+    /// How the sender compares with the log.
+    pub tags: Tags,
+    /// Something we sent.
+    pub ours: bool,
+}
+
+#[derive(Default)]
+pub struct View {
+    pub lines: VecDeque<Line>,
+    pub status: String,
+    pub error: Option<String>,
+    pub silent: bool,
+    pub ntp: Option<f64>,
+    pub median_dt: Option<f32>,
+    pub radio: radio::State,
+    /// The message queued for transmit, when transmitting is enabled.
+    pub next_tx: Option<String>,
+    pub on_air: bool,
+    pub log_count: usize,
+    pub log_path: PathBuf,
+    pub auto_cq: bool,
+    pub auto_call: bool,
+    /// Who is waiting, and whether the operator put them there.
+    pub queue: Vec<(String, bool)>,
+    /// Seconds until the next band hop, when hopping.
+    pub hop_in: Option<u64>,
+    /// Seconds until the watchdog stops transmitting.
+    pub watchdog_in: Option<u64>,
+    /// Entities and continents are known.
+    pub has_cty: bool,
+    pub udp_error: Option<String>,
+    /// Spots waiting to go to PSK Reporter.
+    pub psk_waiting: usize,
+}
+
+pub enum Command {
+    Configure(Config),
+    CallCq,
+    Answer(Line),
+    /// Work this station after the current one.
+    Queue(Line),
+    Unqueue(String),
+    /// Turn Auto CQ and Auto Call on or off.
+    Auto { cq: bool, call: bool },
+    Hop(bool),
+    /// The operator is at the window: restart the watchdog.
+    Touch,
+    Halt,
+}
+
+enum Input {
+    Command(Command),
+    Decoded(Proto, u64, Vec<Line>, Duration),
+    /// The window has closed. The decoder holds a sender, so dropping ours is not enough.
+    Quit,
+}
+
+pub struct Handle {
+    input: Sender<Input>,
+    pub view: Arc<Mutex<View>>,
+    pub waterfall: Arc<Mutex<Waterfall>>,
+    thread: Option<std::thread::JoinHandle<()>>,
+}
+
+impl Handle {
+    pub fn send(&self, command: Command) {
+        let _ = self.input.send(Input::Command(command));
+    }
+}
+
+impl Drop for Handle {
+    fn drop(&mut self) {
+        // Halting first, then closing, lets the transmit thread unkey before we exit.
+        self.send(Command::Halt);
+        let _ = self.input.send(Input::Quit);
+        if let Some(t) = self.thread.take() {
+            let _ = t.join();
+        }
+    }
+}
+
+/// Milliseconds since midnight UTC, as the UDP protocol gives decode times.
+fn day_ms(ms: u64) -> u32 {
+    (ms % 86_400_000) as u32
+}
+
+fn unix_ms() -> u64 {
+    SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_millis() as u64)
+}
+
+pub fn start(config: Config, ctx: egui::Context) -> Handle {
+    let (input, inputs) = mpsc::channel();
+    let view = Arc::new(Mutex::new(View::default()));
+    let waterfall = Arc::new(Mutex::new(Waterfall::new()));
+    let (slots, slot_rx) = mpsc::channel();
+    decoder_thread(slot_rx, input.clone());
+
+    // The NTP thread must not keep the station alive, so it stops when its send fails.
+    let (ntp_tx, ntp) = mpsc::channel();
+    std::thread::spawn(move || {
+        while ntp_tx.send(clock::ntp_offset(NTP_SERVER).ok()).is_ok() {
+            std::thread::sleep(NTP_EVERY);
+        }
+    });
+
+    let (shared, wf) = (view.clone(), waterfall.clone());
+    let thread = std::thread::spawn(move || {
+        let mut station = Station::new(config, shared, wf, slots);
+        loop {
+            match inputs.recv_timeout(Duration::from_millis(20)) {
+                Ok(Input::Command(c)) => station.command(c),
+                Ok(Input::Decoded(proto, start, lines, took)) => station.decoded(proto, start, lines, took),
+                Ok(Input::Quit) | Err(mpsc::RecvTimeoutError::Disconnected) => break,
+                Err(mpsc::RecvTimeoutError::Timeout) => {}
+            }
+            if let Some(offset) = ntp.try_iter().last() {
+                station.view.lock().unwrap().ntp = offset;
+            }
+            if station.tick() {
+                ctx.request_repaint();
+            }
+        }
+    });
+    Handle { input, view, waterfall, thread: Some(thread) }
+}
+
+/// Decodes on its own thread. Ends when the station drops its slot sender.
+fn decoder_thread(slots: Receiver<(Proto, Slot)>, results: Sender<Input>) {
+    // A weak link: results are dropped once the window has closed.
+    std::thread::spawn(move || {
+        // One decoder per mode for the whole session, so callsigns and a7 carry over.
+        let new = |p: Proto| {
+            let mut d = AnyDecoder::with_defaults(p.mode());
+            // Phase 0: on-air recall matched jt9 only with AP on.
+            d.params_mut().ap = ApMode::Full;
+            d
+        };
+        let (mut ft8, mut ft4) = (new(Proto::Ft8), new(Proto::Ft4));
+        for (proto, slot) in slots {
+            let started = Instant::now();
+            let decoder = if proto == Proto::Ft8 { &mut ft8 } else { &mut ft4 };
+            let period = (slot.start_ms / proto.period_ms()) as i64;
+            let result = decoder.decode(&SlotInput::i16(&slot.samples).period(period));
+            let mut lines: Vec<Line> = result
+                .rows
+                .iter()
+                .map(|r| Line {
+                    start_ms: slot.start_ms,
+                    snr: r.decoded.snr_db,
+                    dt: r.decoded.dt_sec,
+                    freq: r.decoded.freq_hz,
+                    text: r.decoded.text.trim().to_string(),
+                    tags: Tags::default(),
+                    ours: false,
+                })
+                .collect();
+            lines.sort_by(|a, b| a.freq.total_cmp(&b.freq));
+            if results.send(Input::Decoded(proto, slot.start_ms, lines, started.elapsed())).is_err() {
+                break;
+            }
+        }
+    });
+}
+
+struct Station {
+    config: Config,
+    view: Arc<Mutex<View>>,
+    waterfall: Arc<Mutex<Waterfall>>,
+    slots: Sender<(Proto, Slot)>,
+    stream: Option<cpal::Stream>,
+    chunks: Receiver<Chunk>,
+    last_audio: Instant,
+    buffer: SlotBuffer,
+    // Declared before the radio so that it is dropped, and unkeys, first.
+    transmitter: Transmitter,
+    radio: Radio,
+    logbook: Option<Logbook>,
+    auto: Auto<Line>,
+    /// The last message sent and how many times in a row.
+    sends: (String, u32),
+    /// Start of the current band-hop dwell; `None` when not hopping.
+    hop_since: Option<Instant>,
+    retuned: Option<Instant>,
+    band: Option<&'static str>,
+    udp: Option<Udp>,
+    psk: Option<Reporter>,
+    /// `Some` means transmitting is enabled.
+    qso: Option<Qso>,
+    /// Which alternate period we transmit in.
+    parity: u64,
+    /// The last period we sent in.
+    sent_period: u64,
+    /// Start of the watchdog: the operator's last action.
+    touched: Instant,
+}
+
+impl Station {
+    fn new(config: Config, view: Arc<Mutex<View>>, waterfall: Arc<Mutex<Waterfall>>, slots: Sender<(Proto, Slot)>) -> Self {
+        let radio = Radio::connect(&config.radio);
+        let transmitter = Self::transmitter(&radio, &config);
+        let cty = config.cty.as_deref().and_then(Cty::load).map(Arc::new);
+        view.lock().unwrap().has_cty = cty.is_some();
+        let logbook = match Logbook::open(&config.log_path, config.wsjtx_log.as_deref(), cty) {
+            Ok(l) => Some(l),
+            Err(e) => {
+                view.lock().unwrap().error = Some(format!("log: {e}"));
+                None
+            }
+        };
+        let proto = config.proto;
+        let mut station = Self {
+            config,
+            view,
+            waterfall,
+            slots,
+            stream: None,
+            chunks: mpsc::channel().1,
+            last_audio: Instant::now(),
+            buffer: SlotBuffer::new(proto.period_ms(), proto.decode_at_ms()),
+            radio,
+            transmitter,
+            logbook,
+            auto: Auto::default(),
+            sends: Default::default(),
+            hop_since: None,
+            retuned: None,
+            band: None,
+            udp: None,
+            psk: None,
+            qso: None,
+            parity: 0,
+            sent_period: 0,
+            touched: Instant::now(),
+        };
+        station.open_input();
+        station.open_udp();
+        station.open_psk();
+        station
+    }
+
+    fn transmitter(radio: &Radio, config: &Config) -> Transmitter {
+        let device = config.output.clone();
+        Transmitter::start(radio.keyer(), move || Card::open(&device))
+    }
+
+    fn open_udp(&mut self) {
+        self.udp = None;
+        let mut error = None;
+        if self.config.udp_on {
+            match Udp::open(&self.config.udp_server) {
+                Ok(u) => self.udp = Some(u),
+                Err(e) => error = Some(e),
+            }
+        }
+        self.view.lock().unwrap().udp_error = error;
+    }
+
+    fn open_psk(&mut self) {
+        let c = &self.config;
+        let ready = c.psk_on && c.my_call.len() >= 3 && c.my_grid.len() >= 4;
+        self.psk = ready.then(|| Reporter::new(psk::SERVER, &c.my_call, &c.my_grid));
+    }
+
+    /// Tell listeners how things stand, and act on what they ask.
+    fn serve_udp(&mut self) {
+        let Some(udp) = &mut self.udp else { return };
+        let partner = self.qso.as_ref().map(|q| q.partner.clone()).unwrap_or_default();
+        udp.update(udp::Status {
+            dial_hz: self.radio.state().tx_slice().map_or(0, |s| (s.mhz * 1e6).round() as u64),
+            mode: self.config.proto.label(),
+            dx_call: partner.call,
+            dx_grid: partner.grid,
+            report: partner.sent.map(seq::report).unwrap_or_default(),
+            tx_enabled: self.qso.is_some() || self.auto.on(),
+            transmitting: self.transmitter.on_air(),
+            tx_hz: self.config.tx_hz as u32,
+            my_call: self.config.my_call.clone(),
+            my_grid: self.config.my_grid.clone(),
+            tx_message: self.qso.as_ref().map(Qso::message).unwrap_or_default(),
+        });
+        for request in udp.requests() {
+            match request {
+                // Stopping is always allowed.
+                udp::Request::Halt { after_current: false } => self.command(Command::Halt),
+                udp::Request::Halt { after_current: true } => {
+                    self.qso = None;
+                    self.auto.cq = false;
+                    self.auto.call = false;
+                    self.auto.queue.clear();
+                }
+                udp::Request::Reply { time_ms, text } if self.config.udp_accept => {
+                    // Only a decode we really made can be answered.
+                    let line = self.view.lock().unwrap().lines.iter().rev().find(|l| !l.ours && day_ms(l.start_ms) == time_ms && l.text == text).cloned();
+                    if let Some(line) = line {
+                        self.command(Command::Answer(line));
+                    }
+                }
+                udp::Request::Reply { .. } => {}
+            }
+        }
+    }
+
+    /// Pass the latest decodes to the listeners.
+    fn publish(&mut self, lines: &[Line]) {
+        let mode = self.config.proto.label();
+        let dial = self.radio.state().tx_slice().map(|s| s.mhz * 1e6);
+        for l in lines {
+            let snr = l.snr.round() as i32;
+            if let Some(udp) = &self.udp {
+                udp.decode(day_ms(l.start_ms), snr, l.dt, l.freq, mode, &l.text);
+            }
+            if let (Some(psk), Some(dial), Some(p)) = (&mut self.psk, dial, seq::parse(&l.text)) {
+                let grid = match p.payload {
+                    seq::Payload::Grid(g) => g,
+                    _ => String::new(),
+                };
+                let hz = (dial + f64::from(l.freq)).round() as u32;
+                psk.spot(Spot { call: p.from, grid, hz, snr: snr.clamp(-128, 127) as i8, mode, time: (l.start_ms / 1000) as u32 });
+            }
+        }
+    }
+
+    fn open_input(&mut self) {
+        self.stream = None;
+        let (tx, rx) = mpsc::channel();
+        match audio::open(&self.config.input, move |c| drop(tx.send(c)), |e| eprintln!("audio: {e}")) {
+            Ok(s) => self.stream = Some(s),
+            Err(e) => self.view.lock().unwrap().error = Some(format!("audio: {e}")),
+        }
+        self.chunks = rx;
+        self.last_audio = Instant::now();
+    }
+
+    /// Stop transmitting and everything that would start it again.
+    fn halt(&mut self, why: Option<String>) {
+        self.qso = None;
+        self.auto.cq = false;
+        self.auto.call = false;
+        self.auto.queue.clear();
+        self.transmitter.halt();
+        if let Some(why) = why {
+            self.view.lock().unwrap().status = why;
+        }
+    }
+
+    fn command(&mut self, command: Command) {
+        self.touched = Instant::now();
+        if !matches!(command, Command::Configure(_) | Command::Touch) {
+            self.view.lock().unwrap().error = None;
+        }
+        match command {
+            Command::Halt => self.halt(Some("Transmit stopped".into())),
+            Command::Configure(new) => {
+                let old = std::mem::replace(&mut self.config, new);
+                if old.input != self.config.input {
+                    self.open_input();
+                }
+                if old.radio != self.config.radio || old.output != self.config.output {
+                    self.halt(None);
+                    self.radio = Radio::connect(&self.config.radio);
+                    self.transmitter = Self::transmitter(&self.radio, &self.config);
+                }
+                if old.proto != self.config.proto {
+                    self.halt(None);
+                    let p = self.config.proto;
+                    self.buffer = SlotBuffer::new(p.period_ms(), p.decode_at_ms());
+                }
+                if old.my_call != self.config.my_call || old.my_grid != self.config.my_grid {
+                    self.halt(None);
+                }
+                if old.udp_on != self.config.udp_on || old.udp_server != self.config.udp_server {
+                    self.open_udp();
+                }
+                if old.psk_on != self.config.psk_on || old.my_call != self.config.my_call || old.my_grid != self.config.my_grid {
+                    self.open_psk();
+                }
+                let filter = &self.config.filter;
+                self.auto.queue.retain(|w| !filter.ignores(&w.call));
+            }
+            Command::CallCq => {
+                if let Some(why) = self.not_ready() {
+                    self.halt(Some(why));
+                    return;
+                }
+                self.start_cq();
+            }
+            Command::Answer(line) => {
+                if let Some(why) = self.not_ready() {
+                    self.halt(Some(why));
+                    return;
+                }
+                self.answer(&line);
+            }
+            Command::Queue(line) => {
+                if let Some(p) = seq::parse(&line.text).filter(|p| p.from != self.config.my_call) {
+                    let rank = line.tags.rank(line.snr.round() as i32);
+                    self.auto.wait(&p.from, line, rank, true, unix_ms());
+                }
+            }
+            Command::Unqueue(call) => self.auto.remove(&call),
+            Command::Auto { cq, call } => {
+                if (cq && !self.auto.cq) || (call && !self.auto.call) {
+                    if let Some(why) = self.not_ready() {
+                        self.halt(Some(why));
+                        return;
+                    }
+                }
+                let stop_cq = self.auto.cq && !cq;
+                self.auto.cq = cq;
+                self.auto.call = call;
+                if stop_cq && self.qso.as_ref().is_some_and(|q| q.step == Step::Cq) {
+                    self.qso = None;
+                }
+                // With Auto Call too, look for someone to answer first.
+                if cq && !call && self.qso.is_none() {
+                    self.start_cq();
+                }
+            }
+            Command::Hop(on) => self.hop_since = on.then(Instant::now),
+            Command::Touch => {}
+        }
+    }
+
+    fn start_cq(&mut self) {
+        // The next period, whichever it is.
+        self.parity = (unix_ms() / self.config.proto.period_ms() + 1) % 2;
+        self.sends = Default::default();
+        self.qso = Some(Qso::call_cq(&self.config.my_call, &self.config.my_grid));
+    }
+
+    /// Start working the sender of a decode.
+    fn answer(&mut self, line: &Line) {
+        let Some(heard) = seq::parse(&line.text).filter(|p| p.from != self.config.my_call) else { return };
+        let now = unix_ms();
+        // Reply in the periods they are not using.
+        self.parity = (line.start_ms / self.config.proto.period_ms() + 1) % 2;
+        let mut qso = Qso::answer(&self.config.my_call, &self.config.my_grid, &heard, line.snr.round() as i32, now / 1000);
+        if self.auto.just_logged(&heard.from, now) {
+            qso.already_logged();
+        }
+        self.auto.remove(&heard.from);
+        self.sends = Default::default();
+        self.qso = Some(qso);
+    }
+
+    /// When idle or only calling CQ, choose what to do next. `lines` are the latest decodes.
+    fn next_target(&mut self, lines: &[Line]) {
+        if self.qso.as_ref().is_some_and(|q| q.step != Step::Cq) {
+            return;
+        }
+        let now = unix_ms();
+        let waiting = self.auto.next(now).map(|w| w.line);
+        let target = waiting.or_else(|| {
+            // Without the log, worked stations cannot be told apart.
+            if !self.auto.call || self.logbook.is_none() {
+                return None;
+            }
+            let home = self.logbook.as_ref().and_then(|l| l.tags(&self.config.my_call, None, None).continent);
+            lines
+                .iter()
+                .filter_map(|l| Some((l, seq::parse(&l.text)?, l.snr.round() as i32)))
+                .filter(|(l, p, snr)| {
+                    p.from != self.config.my_call
+                        && !self.auto.skipped(&p.from, now)
+                        && self.config.filter.wants_cq(&l.text, p, *snr, &l.tags, home.as_deref())
+                })
+                .max_by_key(|(l, _, snr)| l.tags.rank(*snr))
+                .map(|(l, ..)| l.clone())
+        });
+        match target {
+            Some(line) => match self.not_ready() {
+                Some(why) => self.halt(Some(why)),
+                None => self.answer(&line),
+            },
+            None if self.auto.cq && self.qso.is_none() => self.start_cq(),
+            None => {}
+        }
+    }
+
+    /// Move to the next chosen band once the dwell is over.
+    fn hop(&mut self) {
+        let dwell = Duration::from_secs(u64::from(self.config.hop_min.max(1)) * 60);
+        if self.hop_since.is_none_or(|t| t.elapsed() < dwell) || self.transmitter.on_air() || self.auto.has_manual() {
+            return;
+        }
+        let Some(mhz) = self.mhz() else { return };
+        let chosen: Vec<(&'static str, f64)> = self
+            .config
+            .proto
+            .dials()
+            .iter()
+            .copied()
+            .filter(|(band, _)| self.config.hop_bands.split_whitespace().any(|b| b == *band))
+            .collect();
+        // The chosen band after the current one, in frequency order.
+        let Some(&(band, to)) = chosen.iter().find(|(_, f)| *f > mhz + 0.05).or(chosen.first()) else { return };
+        self.hop_since = Some(Instant::now());
+        if (to - mhz).abs() < 0.001 {
+            return;
+        }
+        self.qso = None;
+        self.auto.queue.clear();
+        self.radio.tune(to);
+        self.band = Some(band);
+        self.retuned = Some(Instant::now());
+        self.view.lock().unwrap().status = format!("Hopping to {band}");
+    }
+
+    /// A change of band by hand ends whatever was going on there.
+    fn watch_band(&mut self) {
+        if self.retuned.is_some_and(|t| t.elapsed() < RETUNE_GRACE) {
+            return;
+        }
+        let Some(band) = self.mhz().and_then(band_for) else { return };
+        if self.band.replace(band).is_some_and(|old| old != band) {
+            self.auto.queue.clear();
+            if self.qso.is_some() || self.auto.on() {
+                self.halt(Some("Band changed: transmit stopped".into()));
+            }
+        }
+    }
+
+    fn not_ready(&self) -> Option<String> {
+        if self.config.my_call.len() < 3 || self.config.my_grid.len() < 4 {
+            return Some("Enter your callsign and grid first".into());
+        }
+        self.radio.state().refuse_tx()
+    }
+
+    fn mhz(&self) -> Option<f64> {
+        self.radio.state().tx_slice().map(|s| s.mhz)
+    }
+
+    fn write_log(&mut self, partner: &Partner) {
+        let Some(mhz) = self.mhz() else { return };
+        let contact = Contact {
+            partner,
+            proto: self.config.proto,
+            ended: unix_ms() / 1000,
+            mhz: mhz + f64::from(self.config.tx_hz) / 1e6,
+            my_call: &self.config.my_call,
+            my_grid: &self.config.my_grid,
+        };
+        let status = match self.logbook.as_mut().map(|l| l.add(&contact)) {
+            Some(Ok(())) => format!("Logged {}", partner.call),
+            // Put the record where the operator can still copy it.
+            Some(Err(e)) => format!("NOT LOGGED ({e}): {}", log::record(&contact)),
+            None => format!("NOT LOGGED (no log file): {}", log::record(&contact)),
+        };
+        self.view.lock().unwrap().status = status;
+        if let Some(udp) = &self.udp {
+            udp.logged(&udp::Logged {
+                call: &partner.call,
+                grid: &partner.grid,
+                hz: (contact.mhz * 1e6).round() as u64,
+                mode: self.config.proto.label(),
+                sent: partner.sent.map(seq::report).unwrap_or_default(),
+                received: partner.received.map(seq::report).unwrap_or_default(),
+                started: partner.started,
+                ended: contact.ended,
+                my_call: contact.my_call,
+                my_grid: contact.my_grid,
+                adif: &log::record(&contact),
+            });
+        }
+        self.auto.logged(&partner.call, unix_ms());
+    }
+
+    fn decoded(&mut self, proto: Proto, start_ms: u64, mut lines: Vec<Line>, took: Duration) {
+        if proto != self.config.proto {
+            return;
+        }
+        let band = self.mhz().and_then(band_for);
+        let parsed: Vec<(Parsed, i32)> = lines
+            .iter_mut()
+            .filter_map(|line| {
+                let p = seq::parse(&line.text)?;
+                if let Some(log) = &self.logbook {
+                    let grid = match &p.payload {
+                        seq::Payload::Grid(g) => Some(g.as_str()),
+                        _ => None,
+                    };
+                    line.tags = log.tags(&p.from, grid, band);
+                }
+                Some((p, line.snr.round() as i32))
+            })
+            .collect();
+        let heard = lines.clone();
+        self.publish(&heard);
+        {
+            let mut view = self.view.lock().unwrap();
+            view.status = format!("{} decodes at {} in {:.1} s", lines.len(), hhmmss(start_ms / 1000), took.as_secs_f32());
+            view.lines.extend(lines);
+            while view.lines.len() > MAX_LINES {
+                view.lines.pop_front();
+            }
+            view.median_dt = clock::median(view.lines.iter().rev().filter(|l| !l.ours).take(DT_WINDOW).map(|l| l.dt).collect());
+        }
+
+        // Note who is calling us, other than the station being worked.
+        let now = unix_ms();
+        let partner = self.qso.as_ref().map(|q| q.partner.call.clone()).unwrap_or_default();
+        let mut callers: Vec<&Line> = Vec::new();
+        for line in &heard {
+            let Some(p) = seq::parse(&line.text) else { continue };
+            if p.to.as_deref() == Some(self.config.my_call.as_str()) && p.from != partner && is_calling(&p) && !self.config.filter.ignores(&p.from) {
+                let rank = line.tags.rank(line.snr.round() as i32);
+                self.auto.wait(&p.from, line.clone(), rank, false, now);
+                callers.push(line);
+            }
+        }
+
+        // Only the other station's periods say anything about the QSO.
+        let theirs = (start_ms / proto.period_ms()) % 2 != self.parity;
+        if let Some(qso) = self.qso.as_mut().filter(|_| theirs) {
+            if qso.step == Step::Cq {
+                // Take the most wanted of those answering, unless the operator has chosen.
+                let auto = &self.auto;
+                let best = callers
+                    .iter()
+                    .filter(|l| !auto.has_manual() && !seq::parse(&l.text).is_some_and(|p| auto.on() && auto.skipped(&p.from, now)))
+                    .max_by_key(|l| l.tags.rank(l.snr.round() as i32));
+                if let Some(line) = best {
+                    self.answer(line);
+                }
+            } else {
+                let answered = |p: &Parsed| p.from == qso.partner.call && p.to.as_deref() == Some(qso.my_call.as_str());
+                let quiet = qso.quiet_after_rr73() && !parsed.iter().any(|(p, _)| answered(p));
+                let outcome = qso.heard(&parsed, start_ms / 1000);
+                let call = qso.partner.call.clone();
+                // Still the same message after every allowed try.
+                let stuck = self.auto.on() && self.sends.1 >= self.config.filter.retries && self.sends.0 == qso.message();
+                if let Some(partner) = &outcome.log {
+                    self.write_log(partner);
+                }
+                if outcome.finished || quiet {
+                    self.qso = None;
+                } else if stuck {
+                    self.auto.give_up(&call, now);
+                    self.qso = None;
+                    self.view.lock().unwrap().status = format!("No reply from {call}: moving on");
+                }
+            }
+        }
+        self.next_target(&heard);
+        if self.qso.as_ref().is_none_or(|q| q.step == Step::Cq && theirs) {
+            self.hop();
+        }
+    }
+
+    /// Pump audio, start transmissions, enforce the watchdog. True if the window should redraw.
+    fn tick(&mut self) -> bool {
+        let mut changed = false;
+        while let Ok(chunk) = self.chunks.try_recv() {
+            self.last_audio = Instant::now();
+            self.waterfall.lock().unwrap().feed(&chunk.samples);
+            if let Some(slot) = self.buffer.push(&chunk.samples, chunk.at) {
+                let _ = self.slots.send((self.config.proto, slot));
+            }
+            changed = true;
+        }
+        if let Some(e) = self.transmitter.error() {
+            self.halt(None);
+            self.view.lock().unwrap().error = Some(format!("transmit: {e}"));
+        }
+        self.watch_band();
+        let watchdog = Duration::from_secs(u64::from(self.config.watchdog_min) * 60);
+        if self.qso.is_some() || self.auto.on() {
+            if self.touched.elapsed() > watchdog {
+                self.halt(Some("Watchdog: transmit stopped. Act to start again.".into()));
+            } else if let Some(why) = self.radio.state().refuse_tx() {
+                self.halt(Some(format!("Transmit stopped: {why}")));
+            }
+        }
+        self.start_transmission();
+        self.serve_udp();
+        if let Some(psk) = &mut self.psk {
+            psk.tick();
+        }
+
+        let mut view = self.view.lock().unwrap();
+        let radio = self.radio.state();
+        view.radio = radio;
+        view.silent = self.last_audio.elapsed() > Duration::from_secs(3);
+        view.next_tx = self.qso.as_ref().map(Qso::message);
+        view.on_air = self.transmitter.on_air();
+        view.log_count = self.logbook.as_ref().map_or(0, Logbook::len);
+        view.log_path = self.config.log_path.clone();
+        view.auto_cq = self.auto.cq;
+        view.auto_call = self.auto.call;
+        view.queue = self.auto.queue.iter().map(|w| (w.call.clone(), w.manual)).collect();
+        let dwell = Duration::from_secs(u64::from(self.config.hop_min.max(1)) * 60);
+        view.hop_in = self.hop_since.map(|t| dwell.saturating_sub(t.elapsed()).as_secs());
+        view.watchdog_in = (self.qso.is_some() || self.auto.on()).then(|| watchdog.saturating_sub(self.touched.elapsed()).as_secs());
+        view.psk_waiting = self.psk.as_ref().map_or(0, Reporter::waiting);
+        changed
+    }
+
+    fn start_transmission(&mut self) {
+        let proto = self.config.proto;
+        let now = unix_ms();
+        let period = now / proto.period_ms();
+        let into = now % proto.period_ms();
+        if period % 2 != self.parity || period == self.sent_period || into > proto.late_limit_ms() {
+            return;
+        }
+        let Some(qso) = self.qso.as_mut() else { return };
+        let message = qso.message();
+        let (mut samples, offset) = match tx::waveform(proto, &message, self.config.tx_hz, self.config.level) {
+            Ok(w) => w,
+            Err(e) => return self.halt(Some(e)),
+        };
+        self.sent_period = period;
+        if self.sends.0 == message {
+            self.sends.1 += 1;
+        } else {
+            self.sends = (message.clone(), 1);
+        }
+        // Starting late: drop what should already have been sent, so the rest stays on time.
+        let into = Duration::from_millis(into);
+        let delay = offset.saturating_sub(into);
+        let late = into.saturating_sub(offset);
+        samples.drain(..((late.as_secs_f64() * f64::from(tx::TX_RATE)) as usize).min(samples.len()));
+        self.transmitter.send(Burst { samples, delay });
+        let outcome = qso.sent();
+        self.view.lock().unwrap().lines.push_back(Line {
+            start_ms: period * proto.period_ms(),
+            snr: 0.0,
+            dt: 0.0,
+            freq: self.config.tx_hz,
+            text: message,
+            tags: Tags::default(),
+            ours: true,
+        });
+        if let Some(partner) = &outcome.log {
+            self.write_log(partner);
+        }
+        // The last message is still playing; stop enabling further ones.
+        if outcome.finished {
+            self.qso = None;
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::auto::Filter;
+    use crate::radio::tests::{fake, wait_ready};
+    use crate::tx::tests::Fake;
+    use crate::udp::tests::{halt, kind, reply};
+
+    fn heard(period: u64, text: &str) -> Line {
+        Line { start_ms: period * 7_500, snr: -7.0, dt: 0.2, freq: 900.0, text: text.into(), tags: Tags::default(), ours: false }
+    }
+
+    /// Run the station until it has handed audio to the transmitter.
+    fn until_transmitting(station: &mut Station, played: &Receiver<usize>) -> u64 {
+        let limit = Instant::now() + Duration::from_secs(20);
+        while played.try_recv().is_err() {
+            assert!(Instant::now() < limit, "nothing was transmitted");
+            station.tick();
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        station.sent_period
+    }
+
+    fn config(name: &str, address: String) -> Config {
+        let dir = std::env::temp_dir().join(format!("wsjtz-rs-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        Config {
+            proto: Proto::Ft4,
+            my_call: "K1ABC".into(),
+            my_grid: "FN42".into(),
+            radio: address,
+            input: "no such device".into(),
+            output: "no such device".into(),
+            tx_hz: 1500.0,
+            level: 0.5,
+            watchdog_min: 6,
+            log_path: dir.join("log.adi"),
+            wsjtx_log: None,
+            cty: None,
+            filter: Filter::default(),
+            hop_bands: "40m 20m".into(),
+            hop_min: 1,
+            udp_on: false,
+            udp_server: String::new(),
+            udp_accept: false,
+            psk_on: false,
+        }
+    }
+
+    /// A station on the simulated radio, with transmissions going nowhere.
+    fn station(name: &str) -> (Station, Receiver<usize>, Receiver<String>) {
+        let (address, commands) = fake("DIGU");
+        let view = Arc::new(Mutex::new(View::default()));
+        let mut station = Station::new(config(name, address), view, Arc::new(Mutex::new(Waterfall::new())), mpsc::channel().0);
+        let (played_tx, played) = mpsc::channel();
+        station.transmitter = Transmitter::start(station.radio.keyer(), move || Ok(Fake(played_tx)));
+        wait_ready(&station.radio);
+        (station, played, commands)
+    }
+
+    /// Feed one period's decodes, in the periods we are not sending in.
+    fn hear(station: &mut Station, texts: &[&str]) {
+        let now = unix_ms() / 7_500;
+        let period = if now % 2 == station.parity { now + 1 } else { now };
+        let lines = texts.iter().map(|t| heard(period, t)).collect();
+        station.decoded(Proto::Ft4, period * 7_500, lines, Duration::ZERO);
+    }
+
+    fn partner(station: &Station) -> Option<String> {
+        station.qso.as_ref().map(|q| q.partner.call.clone())
+    }
+
+    #[test]
+    fn auto_call_answers_cqs_gives_up_and_skips() {
+        let (mut station, _played, _commands) = station("autocall");
+        // With entities known, "CQ DX" from our own continent is not for us.
+        let cty = station.config.log_path.with_file_name("cty.dat");
+        std::fs::write(&cty, crate::cty::tests::SAMPLE).unwrap();
+        let cty = Cty::load(&cty).map(Arc::new);
+        station.logbook = Logbook::open(&station.config.log_path, None, cty).ok();
+        station.command(Command::Auto { cq: false, call: true });
+        assert!(station.qso.is_none());
+        hear(&mut station, &["CQ W9XYZ EM48", "CQ DX N0AAA DM79"]);
+        assert_eq!(partner(&station).as_deref(), Some("W9XYZ"));
+        // Sent the allowed number of times with no reply.
+        station.sends = (station.qso.as_ref().unwrap().message(), 5);
+        hear(&mut station, &[]);
+        assert!(station.qso.is_none());
+        hear(&mut station, &["CQ W9XYZ EM48"]);
+        assert!(station.qso.is_none(), "skipped for a while");
+        assert!(station.auto.call);
+        station.command(Command::Halt);
+        assert!(!station.auto.call, "halt turns automation off");
+    }
+
+    #[test]
+    fn callers_wait_their_turn_and_auto_cq_resumes() {
+        let (mut station, _played, _commands) = station("queue");
+        station.command(Command::Auto { cq: true, call: false });
+        assert_eq!(station.qso.as_ref().unwrap().step, Step::Cq);
+        hear(&mut station, &["K1ABC W9XYZ EM48"]);
+        assert_eq!(partner(&station).as_deref(), Some("W9XYZ"));
+        hear(&mut station, &["K1ABC W9XYZ R-05", "K1ABC N0AAA DM79"]);
+        assert_eq!(station.auto.queue.len(), 1);
+        hear(&mut station, &["K1ABC W9XYZ 73"]);
+        assert_eq!(partner(&station).as_deref(), Some("N0AAA"), "the queued caller is next");
+        hear(&mut station, &["W5ZZZ N0AAA -03"]);
+        assert_eq!(station.qso.as_ref().unwrap().step, Step::Cq, "back to CQ when they go elsewhere");
+    }
+
+    #[test]
+    fn automation_times_out() {
+        let (mut station, _played, _commands) = station("watchdog");
+        station.command(Command::Auto { cq: false, call: true });
+        station.touched = Instant::now() - Duration::from_secs(361);
+        station.tick();
+        assert!(!station.auto.call);
+    }
+
+    /// Closing the window drops the handle; that has to end the station.
+    #[test]
+    fn closing_the_window_ends_the_station() {
+        let (address, _commands) = fake("DIGU");
+        let handle = start(config("close", address), egui::Context::default());
+        std::thread::sleep(Duration::from_millis(300));
+        let (done_tx, done) = mpsc::channel();
+        std::thread::spawn(move || {
+            drop(handle);
+            let _ = done_tx.send(());
+        });
+        assert!(done.recv_timeout(Duration::from_secs(10)).is_ok(), "the station did not stop");
+    }
+
+    #[test]
+    fn speaks_to_a_udp_listener() {
+        let listener = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        listener.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+        let (mut station, _played, _commands) = station("udp");
+        station.config.udp_on = true;
+        station.config.udp_server = listener.local_addr().unwrap().to_string();
+        station.open_udp();
+        station.tick();
+        let mut buffer = [0u8; 4096];
+        let mut next = || {
+            let (n, from) = listener.recv_from(&mut buffer).expect("a datagram");
+            (buffer[..n].to_vec(), from)
+        };
+        let (heartbeat, station_address) = next();
+        assert_eq!((kind(&heartbeat), kind(&next().0)), (0, 1));
+        hear(&mut station, &["CQ W9XYZ EM48"]);
+        assert_eq!(kind(&next().0), 2);
+        let time_ms = day_ms(station.view.lock().unwrap().lines[0].start_ms);
+        let serve = |station: &mut Station, datagram: Vec<u8>| {
+            listener.send_to(&datagram, station_address).unwrap();
+            std::thread::sleep(Duration::from_millis(50));
+            station.serve_udp();
+        };
+        serve(&mut station, reply(time_ms, "CQ W9XYZ EM48"));
+        assert!(station.qso.is_none(), "replies are refused until allowed");
+        station.config.udp_accept = true;
+        serve(&mut station, reply(time_ms, "CQ N0AAA DM79"));
+        assert!(station.qso.is_none(), "only real decodes can be answered");
+        serve(&mut station, reply(time_ms, "CQ W9XYZ EM48"));
+        assert_eq!(partner(&station).as_deref(), Some("W9XYZ"));
+        serve(&mut station, halt(false));
+        assert!(station.qso.is_none());
+
+        // A logged contact is announced both ways.
+        let done = Partner { call: "W9XYZ".into(), grid: "EM48".into(), sent: Some(-7), received: Some(-9), started: 1_798_000_000 };
+        station.write_log(&done);
+        let mut kinds = Vec::new();
+        while !kinds.contains(&12) {
+            kinds.push(kind(&next().0));
+        }
+        assert!(kinds.contains(&5), "{kinds:?}");
+    }
+
+    #[test]
+    fn hops_between_chosen_bands_when_idle() {
+        let (mut station, _played, commands) = station("hop");
+        station.tick();
+        station.command(Command::Hop(true));
+        hear(&mut station, &[]);
+        station.hop_since = Some(Instant::now() - Duration::from_secs(61));
+        hear(&mut station, &[]);
+        let start = Instant::now();
+        while station.mhz() != Some(7.0475) {
+            assert!(start.elapsed() < Duration::from_secs(5), "did not retune: {:?}", station.mhz());
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        station.tick();
+        assert_eq!(station.band, Some("40m"));
+        assert!(commands.try_iter().any(|c| c == "slice tune 0 7.047500"));
+    }
+
+    /// A whole CQ contact in FT4, in real time, against the simulated radio.
+    #[test]
+    fn calls_cq_works_a_caller_and_logs_it() {
+        let (address, commands) = fake("DIGU");
+        let config = config("station", address);
+        let dir = config.log_path.parent().unwrap().to_path_buf();
+        let view = Arc::new(Mutex::new(View::default()));
+        let mut station = Station::new(config, view.clone(), Arc::new(Mutex::new(Waterfall::new())), mpsc::channel().0);
+        let (played_tx, played) = mpsc::channel();
+        station.transmitter = Transmitter::start(station.radio.keyer(), move || Ok(Fake(played_tx)));
+        wait_ready(&station.radio);
+
+        station.command(Command::CallCq);
+        let cq = until_transmitting(&mut station, &played);
+        let took = Duration::from_millis(100);
+        station.decoded(Proto::Ft4, (cq + 1) * 7_500, vec![heard(cq + 1, "K1ABC W9XYZ EM48")], took);
+        let report = until_transmitting(&mut station, &played);
+        station.decoded(Proto::Ft4, (report + 1) * 7_500, vec![heard(report + 1, "K1ABC W9XYZ R-11")], took);
+        let rr73 = until_transmitting(&mut station, &played);
+        station.decoded(Proto::Ft4, (rr73 + 1) * 7_500, vec![heard(rr73 + 1, "K1ABC W9XYZ 73")], took);
+
+        assert!(station.qso.is_none(), "transmit should be off after the contact");
+        let sent: Vec<String> = view.lock().unwrap().lines.iter().filter(|l| l.ours).map(|l| l.text.clone()).collect();
+        assert_eq!(sent, ["CQ K1ABC FN42", "W9XYZ K1ABC -07", "W9XYZ K1ABC RR73"]);
+        let log = std::fs::read_to_string(dir.join("log.adi")).unwrap();
+        assert!(log.contains("<call:5>W9XYZ <gridsquare:4>EM48 <mode:4>MFSK <submode:3>FT4 <rst_sent:3>-07 <rst_rcvd:3>-11"), "{log}");
+        assert_eq!(log.matches("<eor>").count(), 1);
+        drop(station);
+        std::thread::sleep(Duration::from_millis(100));
+        let keys: Vec<String> = commands.try_iter().filter(|c| c.starts_with("xmit")).collect();
+        assert_eq!(keys.iter().filter(|c| *c == "xmit 1").count(), 3, "{keys:?}");
+        assert_eq!(keys.last().map(String::as_str), Some("xmit 0"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
