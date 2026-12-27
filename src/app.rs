@@ -6,7 +6,7 @@ use eframe::egui::{self, Align, Align2, Color32, FontId, Layout, Rect, RichText,
 use egui_extras::{Column, TableBuilder};
 
 use crate::audio;
-use crate::auto::CONTINENTS;
+use crate::auto::{Show, CONTINENTS, WANTS};
 use crate::band::Proto;
 use crate::config::Config;
 use crate::log::{self, Entry};
@@ -37,7 +37,7 @@ pub struct App {
     log: Option<(u64, Vec<Entry>)>,
     search: String,
     /// The newest line and the filter when the activity list last scrolled.
-    scrolled_to: Option<(u64, usize, bool)>,
+    scrolled_to: Option<(u64, usize, Show)>,
     /// The logging last announced, and the announcement still showing.
     seen_log: u64,
     /// Where we are listening for the station of interest, and the decode that
@@ -165,7 +165,6 @@ impl App {
             ui.toggle_value(&mut self.show_filters, "Settings");
             ui.toggle_value(&mut self.show_log, "Log");
             ui.toggle_value(&mut self.show_colors, "Colors");
-            ui.checkbox(&mut draft.cq_only, "Show CQ Only").on_hover_text("Your calls, your QSO and anyone calling you still show.");
             let mut hopping = view.hop_in.is_some();
             if ui.toggle_value(&mut hopping, "Band Hop").changed() {
                 self.station.send(Command::Hop(hopping));
@@ -727,7 +726,12 @@ impl App {
                     ui.horizontal(|ui| {
                         let time = format!("{} UTC", hhmmss(line.start_ms / 1000));
                         ui.label(RichText::new(time).monospace().strong().background_color(Color32::from_gray(205)).color(Color32::BLACK));
-                        call_link(ui, station.as_deref().unwrap_or(""));
+                        let call = station.as_deref().unwrap_or("");
+                        call_link(ui, call);
+                        if view.session.iter().any(|(c, band)| c == call && line.band == Some(band)) {
+                            let logged = RichText::new("[Logged]").monospace().strong().color(Color32::from_rgb(90, 220, 120));
+                            ui.label(logged).on_hover_text("This contact is in your log.");
+                        }
                     });
                 }
                 let db = if line.ours { " TX".to_string() } else { format!("{:>3.0}", line.snr) };
@@ -778,7 +782,44 @@ impl App {
         });
     }
 
+    /// The boxes that narrow the activity list, folded away until wanted.
+    fn filter_bar(&mut self, ui: &mut egui::Ui) {
+        let show = &mut self.draft.show;
+        let title = match show.ticked() {
+            0 => "Filter".to_string(),
+            n => format!("Filter ({n} On)"),
+        };
+        egui::CollapsingHeader::new(title).id_source("filter").show(ui, |ui| {
+            // The list below wants no gaps; these boxes do.
+            ui.spacing_mut().item_spacing.x = 8.0;
+            let bit = |ui: &mut egui::Ui, bits: &mut u8, i: usize, name: &str| {
+                let mut on = *bits & (1 << i) != 0;
+                if ui.checkbox(&mut on, name).changed() {
+                    *bits ^= 1 << i;
+                }
+            };
+            ui.horizontal_wrapped(|ui| {
+                ui.checkbox(&mut show.cq_only, "CQ Only");
+                ui.separator();
+                for (i, name) in WANTS.iter().enumerate() {
+                    bit(ui, &mut show.wants, i, name);
+                }
+            });
+            ui.horizontal_wrapped(|ui| {
+                ui.label("Continents");
+                for (i, name) in CONTINENTS.iter().enumerate() {
+                    bit(ui, &mut show.continents, i, name);
+                }
+                if ui.add_enabled(*show != Show::default(), egui::Button::new("Show All")).clicked() {
+                    *show = Show::default();
+                }
+            });
+            ui.weak("Your transmissions, your QSO and anyone calling you always show.");
+        });
+    }
+
     fn decode_list(&mut self, ui: &mut egui::Ui) {
+        self.filter_bar(ui);
         const HEADINGS: [&str; 7] = ["UTC", "dB", "DT", "Hz", "Message", "Country", "Info"];
         let view = self.station.view.lock().unwrap();
         let mut action: Option<Command> = None;
@@ -791,8 +832,8 @@ impl App {
 
         // A break is drawn wherever a new period starts.
         let mut rows: Vec<Row> = Vec::with_capacity(view.lines.len() + 200);
-        let cq_only = self.config.cq_only;
-        let listed: Vec<&Line> = view.lines.iter().filter(|l| !cq_only || passes_cq_only(l, me, partner)).collect();
+        let show = self.config.show;
+        let listed: Vec<&Line> = view.lines.iter().filter(|l| listed_under(l, show, me, partner)).collect();
         for period in listed.chunk_by(|a, b| a.start_ms == b.start_ms) {
             rows.push(Row::Break(period[0].start_ms, period[0].band));
             // Callers and the present QSO go just under the divider, where a
@@ -806,7 +847,7 @@ impl App {
         // A busy period is taller than the list, so whenever lines arrive it goes
         // to the newest period's divider. A short one still ends up at the end.
         // (The table's own stick-to-bottom would override this.)
-        let newest = view.lines.back().map(|l| (l.start_ms, view.lines.len(), cq_only));
+        let newest = view.lines.back().map(|l| (l.start_ms, view.lines.len(), show));
         let jump = (newest != self.scrolled_to).then(|| rows.iter().rposition(|r| matches!(r, Row::Break(..)))).flatten();
         self.scrolled_to = newest;
         // No gaps, so that a row's color runs right across.
@@ -942,15 +983,21 @@ impl App {
     }
 }
 
-/// Our own transmissions, anyone calling us, and the station being worked.
-fn concerns_us(line: &Line, me: &str, partner: Option<&str>) -> bool {
-    line.ours || seq::parse(&line.text).is_some_and(|p| p.to.as_deref() == Some(me) || partner == Some(p.from.as_str()))
+/// Whether our call is anywhere in the message. Not every call to us has the
+/// standard shape: contest exchanges and "R FN42" do not.
+fn names_us(text: &str, me: &str) -> bool {
+    !me.is_empty() && text.split_whitespace().any(|w| w.trim_matches(['<', '>', ';']) == me)
 }
 
-/// What the activity list keeps when showing only CQs. Whoever calls us is
-/// never hidden.
-fn passes_cq_only(line: &Line, me: &str, partner: Option<&str>) -> bool {
-    line.text == "CQ" || line.text.starts_with("CQ ") || concerns_us(line, me, partner)
+/// Our own transmissions, anyone calling us, and the station being worked.
+fn concerns_us(line: &Line, me: &str, partner: Option<&str>) -> bool {
+    line.ours || names_us(&line.text, me) || seq::parse(&line.text).is_some_and(|p| partner == Some(p.from.as_str()))
+}
+
+/// What the activity list keeps under the filter. Whoever calls us is never
+/// hidden.
+fn listed_under(line: &Line, show: Show, me: &str, partner: Option<&str>) -> bool {
+    concerns_us(line, me, partner) || show.passes(line.text == "CQ" || line.text.starts_with("CQ "), &line.tags)
 }
 
 /// The station's page on QRZ.com. A portable call is looked up by its licensed
@@ -1020,7 +1067,7 @@ fn kinds_of(line: &Line, me: &str, partner: Option<&str>) -> Vec<Kind> {
     if partner == Some(p.from.as_str()) {
         kinds.push(Kind::CurrentQso);
     }
-    if !me.is_empty() && p.to.as_deref() == Some(me) {
+    if names_us(&line.text, me) {
         kinds.push(Kind::CallingMe);
     }
     if p.to.is_none() {
@@ -1056,13 +1103,22 @@ mod tests {
     use crate::auto::Tags;
 
     #[test]
-    fn cq_only_never_hides_a_caller() {
-        let line = |text: &str, ours| Line { start_ms: 0, snr: 0.0, dt: 0.0, freq: 0.0, text: text.into(), tags: Default::default(), ours, band: None };
-        let shows = |text| passes_cq_only(&line(text, false), "K1ABC", Some("W9XYZ"));
+    fn filters_never_hide_a_caller() {
+        let line = |text: &str, ours, tags| Line { start_ms: 0, snr: 0.0, dt: 0.0, freq: 0.0, text: text.into(), tags, ours, band: None };
+        let cq = Show { cq_only: true, ..Show::default() };
+        let shows = |text| listed_under(&line(text, false, Default::default()), cq, "K1ABC", Some("W9XYZ"));
         assert!(shows("CQ N0AAA DM79") && shows("CQ DX N0AAA DM79"));
         assert!(shows("K1ABC N0AAA -05") && shows("K1ABC N0AAA DM79") && shows("N0AAA W9XYZ 73"));
         assert!(!shows("N0AAA K2DEF -05"));
-        assert!(passes_cq_only(&line("W9XYZ K1ABC FN42", true), "K1ABC", None));
+        // Calls that are not of the standard shape still count.
+        assert!(shows("K1ABC N0AAA R FN42") && shows("<K1ABC> N0AAA 5NN") && shows("N0AAA RR73; K1ABC <KH1> -08"));
+        assert!(listed_under(&line("W9XYZ K1ABC FN42", true, Default::default()), cq, "K1ABC", None));
+
+        // Any ticked tag will do, but the continent must match as well.
+        let europe = crate::auto::Tags { new_grid: true, continent: Some("EU".into()), ..Default::default() };
+        let under = |wants, continents| Show { wants, continents, ..Show::default() }.passes(false, &europe);
+        assert!(under(0, 0) && under(1 << 3, 0) && under(1 | 1 << 3, 1 << 2));
+        assert!(!under(1, 0) && !under(1 << 3, 1));
     }
 
     #[test]

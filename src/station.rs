@@ -1293,7 +1293,7 @@ mod tests {
             swr_limit: 2.5,
             styles: Default::default(),
             psk_query: false,
-            cq_only: false,
+            show: Default::default(),
             watch: Default::default(),
             look: Default::default(),
             states_db: None,

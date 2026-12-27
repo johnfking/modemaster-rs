@@ -2,7 +2,7 @@
 
 use std::path::PathBuf;
 
-use crate::auto::Filter;
+use crate::auto::{Filter, Show};
 use crate::band::Proto;
 use crate::log::band_for;
 use crate::style::Styles;
@@ -36,8 +36,8 @@ pub struct Config {
     pub swr_guard: bool,
     /// Ask PSK Reporter who has heard us.
     pub psk_query: bool,
-    /// Show only CQs in the activity list, and what concerns us.
-    pub cq_only: bool,
+    /// What the activity list is narrowed to.
+    pub show: Show,
     /// Frequencies the operator added to the usual ones, in MHz.
     pub freqs: Vec<(Proto, f64)>,
     pub swr_limit: f32,
@@ -124,7 +124,7 @@ impl Config {
             auto_tx: get("auto_tx", "-", "false") == "true",
             swr_guard: get("swr_guard", "-", "true") == "true",
             psk_query: get("psk_query", "-", "false") == "true",
-            cq_only: get("cq_only", "-", "false") == "true",
+            show: Show::load(|key| storage.and_then(|s| s.get_string(key))),
             freqs: storage.and_then(|s| s.get_string("freqs")).map(|v| parse_freqs(&v)).unwrap_or_default(),
             swr_limit: number("swr_limit", 2.5),
             look: Look::load(|key| storage.and_then(|s| s.get_string(key))),
@@ -161,7 +161,7 @@ impl Config {
         storage.set_string("auto_tx", self.auto_tx.to_string());
         storage.set_string("swr_guard", self.swr_guard.to_string());
         storage.set_string("psk_query", self.psk_query.to_string());
-        storage.set_string("cq_only", self.cq_only.to_string());
+        self.show.save(|key, value| storage.set_string(key, value));
         let freqs: Vec<String> = self.freqs.iter().map(|(p, mhz)| format!("{}:{mhz:.6}", p.label())).collect();
         storage.set_string("freqs", freqs.join(" "));
         storage.set_string("swr_limit", self.swr_limit.to_string());

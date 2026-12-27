@@ -134,6 +134,46 @@ impl Filter {
     }
 }
 
+/// The things the activity list can be narrowed to.
+pub const WANTS: [&str; 6] = ["Hears Me", "New DXCC", "New Band DXCC", "New Grid", "New Call", "Watched"];
+
+/// What the activity list is narrowed to. Nothing ticked shows everything.
+#[derive(Clone, Copy, Default, PartialEq, Debug)]
+pub struct Show {
+    pub cq_only: bool,
+    /// Bits in the order of [`WANTS`]: a station needs any one of those ticked.
+    pub wants: u8,
+    /// Bits in the order of [`CONTINENTS`]: a station must be on one of them.
+    pub continents: u8,
+}
+
+impl Show {
+    pub fn load(get: impl Fn(&str) -> Option<String>) -> Self {
+        let bits = |key| get(key).and_then(|v| v.parse().ok()).unwrap_or(0);
+        Self { cq_only: get("cq_only").as_deref() == Some("true"), wants: bits("show_wants"), continents: bits("show_continents") }
+    }
+
+    pub fn save(&self, mut set: impl FnMut(&str, String)) {
+        set("cq_only", self.cq_only.to_string());
+        set("show_wants", self.wants.to_string());
+        set("show_continents", self.continents.to_string());
+    }
+
+    /// How many boxes are ticked.
+    pub fn ticked(&self) -> u32 {
+        u32::from(self.cq_only) + self.wants.count_ones() + self.continents.count_ones()
+    }
+
+    /// Whether a message from a station like this passes.
+    pub fn passes(&self, is_cq: bool, tags: &Tags) -> bool {
+        let has = [tags.heard_me, tags.new_entity, tags.new_entity_band, tags.new_grid, tags.new_call, tags.watched];
+        let wanted = self.wants == 0 || has.iter().enumerate().any(|(i, on)| *on && self.wants & (1 << i) != 0);
+        let here = self.continents == 0
+            || tags.continent.as_deref().and_then(|c| CONTINENTS.iter().position(|x| *x == c)).is_some_and(|i| self.continents & (1 << i) != 0);
+        (is_cq || !self.cq_only) && wanted && here
+    }
+}
+
 /// A station waiting to be worked.
 #[derive(Clone, Debug)]
 pub struct Waiting<L> {
