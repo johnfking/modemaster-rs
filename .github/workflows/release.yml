@@ -13,7 +13,7 @@ jobs:
       # No Visual C++ runtime needed on the machine that runs it.
       RUSTFLAGS: -C target-feature=+crt-static
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - run: rustup update stable
       - run: cargo test --release --locked
       - run: cargo build --release --locked
