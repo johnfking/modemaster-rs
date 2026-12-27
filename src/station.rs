@@ -91,9 +91,11 @@ pub struct View {
     pub auto_call: bool,
     /// The stations calling us that are waiting their turn.
     pub queue: Vec<Waiting<Line>>,
+    /// The waiting stations are being worked through in turn.
+    pub running: bool,
     /// Seconds until the next band hop, when hopping.
     pub hop_in: Option<u64>,
-    /// Seconds until the watchdog stops transmitting.
+    /// Seconds until the station being worked is given up on.
     pub watchdog_in: Option<u64>,
     /// Entities and continents are known.
     pub has_cty: bool,
@@ -122,6 +124,10 @@ pub enum Command {
     /// Work this station after the current one.
     Queue(Line),
     Unqueue(String),
+    /// Move a waiting station to another's place in the line.
+    Reorder(String, String),
+    /// Give up on the station being worked and take the next.
+    Skip,
     /// Turn Auto CQ and Auto Call on or off.
     Auto { cq: bool, call: bool },
     Hop(bool),
@@ -134,8 +140,6 @@ pub enum Command {
     Send(Step, Option<Line>),
     /// Log the present or last contact as it stands.
     LogNow,
-    /// The operator is at the window: restart the watchdog.
-    Touch,
     Halt,
 }
 
@@ -282,8 +286,6 @@ struct Station {
     radio: Radio,
     logbook: Option<Logbook>,
     auto: Auto<Line>,
-    /// The last message sent and how many times in a row.
-    sends: (String, u32),
     /// Start of the current band-hop dwell; `None` when not hopping.
     hop_since: Option<Instant>,
     retuned: Option<Instant>,
@@ -291,6 +293,9 @@ struct Station {
     /// A band change waiting for the transmitter to unkey.
     tune_to: Option<(&'static str, f64)>,
     keyed_since: Option<Instant>,
+    /// Set by a contact, cleared once nobody is waiting: until then the next
+    /// in line is called without being asked.
+    running: bool,
     /// The contact last ended, and its parity, so that it can be resumed.
     last: Option<(Qso, u64)>,
     heard: Heard,
@@ -323,8 +328,8 @@ struct Station {
     parity: u64,
     /// The last period we sent in.
     sent_period: u64,
-    /// Start of the watchdog: the operator's last action.
-    touched: Instant,
+    /// When the present contact last moved on: the watchdog runs from here.
+    progressed: Instant,
 }
 
 impl Station {
@@ -358,12 +363,12 @@ impl Station {
             transmitter,
             logbook,
             auto: Auto::default(),
-            sends: Default::default(),
             hop_since: None,
             retuned: None,
             band: None,
             tune_to: None,
             keyed_since: None,
+            running: false,
             last: None,
             heard: Heard::default(),
             period: 0,
@@ -385,7 +390,7 @@ impl Station {
             qso: None,
             parity: 0,
             sent_period: 0,
-            touched: Instant::now(),
+            progressed: Instant::now(),
         };
         station.open_input();
         station.open_udp();
@@ -492,6 +497,7 @@ impl Station {
         self.auto.cq = false;
         self.auto.call = false;
         self.auto.queue.clear();
+        self.running = false;
         self.transmitter.halt();
         if let Some(why) = why {
             self.view.lock().unwrap().status = why;
@@ -499,8 +505,7 @@ impl Station {
     }
 
     fn command(&mut self, command: Command) {
-        self.touched = Instant::now();
-        if !matches!(command, Command::Configure(_) | Command::Touch) {
+        if !matches!(command, Command::Configure(_)) {
             self.view.lock().unwrap().error = None;
         }
         match command {
@@ -556,11 +561,12 @@ impl Station {
             }
             Command::Queue(line) => {
                 if let Some(p) = seq::parse(&line.text).filter(|p| p.from != self.config.my_call) {
-                    let rank = line.tags.rank(line.snr.round() as i32);
-                    self.auto.wait(&p.from, line, rank, true, unix_ms());
+                    self.auto.wait(&p.from, line, true, unix_ms());
                 }
             }
-            Command::Unqueue(call) => self.auto.remove(&call),
+            Command::Unqueue(call) => self.auto.give_up(&call, unix_ms()),
+            Command::Reorder(call, target) => self.auto.move_to(&call, &target),
+            Command::Skip => self.skip(),
             Command::Auto { cq, call } => {
                 if (cq && !self.auto.cq) || (call && !self.auto.call) {
                     if let Some(why) = self.not_ready() {
@@ -587,7 +593,6 @@ impl Station {
             Command::Tune(mhz) => self.go_to(mhz),
             Command::Send(step, line) => self.send_step(step, line),
             Command::LogNow => self.log_now(),
-            Command::Touch => {}
         }
     }
 
@@ -628,7 +633,7 @@ impl Station {
                 qso.partner.sent.get_or_insert(line.snr.round() as i32);
             }
             qso.step = step;
-            self.sends = Default::default();
+            self.progressed = Instant::now();
         }
     }
 
@@ -678,7 +683,6 @@ impl Station {
         self.view.lock().unwrap().lines.iter_mut().for_each(update);
         for w in &mut self.auto.queue {
             update(&mut w.line);
-            w.rank = w.line.tags.rank(w.line.snr.round() as i32);
         }
     }
 
@@ -694,10 +698,21 @@ impl Station {
         self.tune_to = Some((band, mhz));
     }
 
+    /// Leave the station being worked, even mid-transmission, for the next.
+    fn skip(&mut self) {
+        let Some(call) = self.qso.as_ref().filter(|q| q.step != Step::Cq).map(|q| q.partner.call.clone()) else { return };
+        self.auto.give_up(&call, unix_ms());
+        self.end_qso();
+        if self.transmitter.on_air() {
+            self.transmitter.halt();
+        }
+        self.view.lock().unwrap().status = format!("Skipped {call}");
+        self.next_target(&[]);
+    }
+
     fn start_cq(&mut self) {
         // The next period, whichever it is.
         self.parity = (unix_ms() / self.config.proto.period_ms() + 1) % 2;
-        self.sends = Default::default();
         let mut qso = Qso::call_cq(&self.config.my_call, &self.config.my_grid);
         qso.cq_to = seq::cq_word(&self.config.cq_to);
         self.pick_tx_spot();
@@ -744,10 +759,11 @@ impl Station {
             qso.already_logged();
         }
         self.auto.remove(&heard.from);
-        self.sends = Default::default();
         self.pick_tx_spot();
         self.end_qso();
         self.qso = Some(qso);
+        self.running = true;
+        self.progressed = Instant::now();
     }
 
     /// When idle or only calling CQ, choose what to do next. `lines` are the latest decodes.
@@ -756,7 +772,10 @@ impl Station {
             return;
         }
         let now = unix_ms();
-        let waiting = self.auto.next(now).map(|w| w.line);
+        let waiting = self.auto.next(now, self.running).map(|w| w.line);
+        if waiting.is_none() && self.auto.queue.is_empty() {
+            self.running = false;
+        }
         let target = waiting.or_else(|| {
             // Without the log, worked stations cannot be told apart.
             if !self.auto.call || self.logbook.is_none() {
@@ -771,7 +790,10 @@ impl Station {
                         && !self.auto.skipped(&p.from, now)
                         && self.config.filter.wants_cq(&l.text, p, *snr, &l.tags, home.as_deref())
                 })
-                .max_by_key(|(l, _, snr)| l.tags.rank(*snr))
+                .max_by_key(|(l, _, snr)| {
+                    let heard_me = l.tags.heard_me && self.config.filter.prefer_heard;
+                    Tags { heard_me, ..l.tags.clone() }.rank(*snr)
+                })
                 .map(|(l, ..)| l.clone())
         });
         match target {
@@ -787,7 +809,8 @@ impl Station {
     /// Move to the next chosen band once the dwell is over.
     fn hop(&mut self) {
         let dwell = Duration::from_secs(u64::from(self.config.hop_min.max(1)) * 60);
-        if self.hop_since.is_none_or(|t| t.elapsed() < dwell) || self.transmitter.on_air() || self.auto.has_manual() {
+        let waiting = self.auto.has_manual() || (self.running && !self.auto.queue.is_empty());
+        if self.hop_since.is_none_or(|t| t.elapsed() < dwell) || self.transmitter.on_air() || waiting {
             return;
         }
         let Some(mhz) = self.mhz() else { return };
@@ -1014,9 +1037,8 @@ impl Station {
         let mut callers: Vec<&Line> = Vec::new();
         for line in &heard {
             let Some(p) = seq::parse(&line.text) else { continue };
-            if p.to.as_deref() == Some(self.config.my_call.as_str()) && p.from != partner && is_calling(&p) && !self.config.filter.ignores(&p.from) {
-                let rank = line.tags.rank(line.snr.round() as i32);
-                self.auto.wait(&p.from, line.clone(), rank, false, now);
+            if p.to.as_deref() == Some(self.config.my_call.as_str()) && p.from != partner && is_calling(&p) && !self.config.filter.ignores(&p.from) && !self.auto.skipped(&p.from, now) {
+                self.auto.wait(&p.from, line.clone(), false, now);
                 callers.push(line);
             }
         }
@@ -1032,7 +1054,7 @@ impl Station {
                 let auto = &self.auto;
                 let best = callers
                     .iter()
-                    .filter(|l| !auto.has_manual() && !seq::parse(&l.text).is_some_and(|p| auto.on() && auto.skipped(&p.from, now)))
+                    .filter(|_| !auto.has_manual())
                     .max_by_key(|l| l.tags.rank(l.snr.round() as i32));
                 if let Some(line) = best {
                     self.answer(line);
@@ -1040,16 +1062,20 @@ impl Station {
             } else {
                 let answered = |p: &Parsed| p.from == qso.partner.call && p.to.as_deref() == Some(qso.my_call.as_str());
                 let quiet = qso.quiet_after_rr73() && !parsed.iter().any(|(p, _)| answered(p));
+                let before = qso.step;
                 let outcome = qso.heard(&parsed, start_ms / 1000);
+                if qso.step != before {
+                    self.progressed = Instant::now();
+                }
                 let call = qso.partner.call.clone();
-                // Still the same message after every allowed try.
-                let stuck = self.auto.on() && self.sends.1 >= self.config.filter.retries && self.sends.0 == qso.message();
+                // A repeat of what they said before is not moving on.
+                let stalled = self.progressed.elapsed() >= Duration::from_secs(u64::from(self.config.watchdog_s));
                 if let Some(partner) = &outcome.log {
                     self.write_log(partner);
                 }
                 if outcome.finished || quiet {
                     self.end_qso();
-                } else if stuck {
+                } else if stalled {
                     self.auto.give_up(&call, now);
                     self.end_qso();
                     self.view.lock().unwrap().status = format!("No reply from {call}: moving on");
@@ -1123,13 +1149,17 @@ impl Station {
         }
         self.watch_band();
         self.mark_waterfall();
-        let watchdog = Duration::from_secs(u64::from(self.config.watchdog_min) * 60);
-        if self.qso.is_some() || self.auto.on() {
-            if self.touched.elapsed() > watchdog {
-                self.halt(Some("Watchdog: transmit stopped. Act to start again.".into()));
-            } else if let Some(why) = self.radio.state().refuse_tx() {
-                self.halt(Some(format!("Transmit stopped: {why}")));
-            }
+        // Should decodes stop arriving, the watchdog still runs out.
+        let watchdog = Duration::from_secs(u64::from(self.config.watchdog_s));
+        let grace = Duration::from_millis(2 * self.config.proto.period_ms());
+        let working = self.qso.as_ref().is_some_and(|q| q.step != Step::Cq);
+        if working && self.progressed.elapsed() > watchdog + grace {
+            self.skip();
+        }
+        if (self.qso.is_some() || self.auto.on())
+            && let Some(why) = self.radio.state().refuse_tx()
+        {
+            self.halt(Some(format!("Transmit stopped: {why}")));
         }
         self.start_transmission();
         self.guard_swr();
@@ -1150,9 +1180,11 @@ impl Station {
         view.auto_cq = self.auto.cq;
         view.auto_call = self.auto.call;
         view.queue = self.auto.queue.clone();
+        view.running = self.running;
         let dwell = Duration::from_secs(u64::from(self.config.hop_min.max(1)) * 60);
         view.hop_in = self.hop_since.map(|t| dwell.saturating_sub(t.elapsed()).as_secs());
-        view.watchdog_in = (self.qso.is_some() || self.auto.on()).then(|| watchdog.saturating_sub(self.touched.elapsed()).as_secs());
+        let working = self.qso.as_ref().is_some_and(|q| q.step != Step::Cq);
+        view.watchdog_in = working.then(|| watchdog.saturating_sub(self.progressed.elapsed()).as_secs());
         view.tx_hz = self.tx_hz;
         (view.power, view.swr) = (self.peak_power, self.peak_swr);
         view.partner = self.qso.as_ref().filter(|q| q.step != Step::Cq).map(|q| q.partner.call.clone());
@@ -1181,11 +1213,6 @@ impl Station {
             Err(e) => return self.halt(Some(e)),
         };
         self.sent_period = period;
-        if self.sends.0 == message {
-            self.sends.1 += 1;
-        } else {
-            self.sends = (message.clone(), 1);
-        }
         // Starting late: drop what should already have been sent, so the rest stays on time.
         let into = Duration::from_millis(into);
         let delay = offset.saturating_sub(into);
@@ -1249,7 +1276,7 @@ mod tests {
             output: "no such device".into(),
             tx_hz: 1500.0,
             level: 0.5,
-            watchdog_min: 6,
+            watchdog_s: 60,
             log_path: dir.join("log.adi"),
             wsjtx_log: None,
             cty: None,
@@ -1309,8 +1336,8 @@ mod tests {
         assert!(station.qso.is_none());
         hear(&mut station, &["CQ W9XYZ EM48", "CQ DX N0AAA DM79"]);
         assert_eq!(partner(&station).as_deref(), Some("W9XYZ"));
-        // Sent the allowed number of times with no reply.
-        station.sends = (station.qso.as_ref().unwrap().message(), 5);
+        // No reply for longer than the watchdog allows.
+        station.progressed = Instant::now() - Duration::from_secs(61);
         hear(&mut station, &[]);
         assert!(station.qso.is_none());
         hear(&mut station, &["CQ W9XYZ EM48"]);
@@ -1351,6 +1378,26 @@ mod tests {
         station.command(Command::CallCq);
         assert_eq!(station.qso.as_ref().unwrap().message(), "CQ POTA K1ABC FN42");
         assert!(station.tx_hz + 50.0 < 1480.0 || station.tx_hz > 1580.0, "{}", station.tx_hz);
+    }
+
+    #[test]
+    fn works_the_waiting_room_in_order_and_skips() {
+        let (mut station, _played, _commands) = station("room");
+        station.tick();
+        // Someone calling out of the blue is not answered by itself.
+        hear(&mut station, &["K1ABC N0AAA DM79"]);
+        assert!(station.qso.is_none());
+        station.command(Command::Unqueue("N0AAA".into()));
+        station.command(Command::Answer(heard(1, "CQ W9XYZ EM48")));
+        hear(&mut station, &["K1ABC W1AAA FN31", "K1ABC W2BBB FN20", "K1ABC W3CCC FM19"]);
+        station.command(Command::Reorder("W3CCC".into(), "W2BBB".into()));
+        station.command(Command::Skip);
+        assert_eq!(partner(&station).as_deref(), Some("W1AAA"), "first come, first worked");
+        station.command(Command::Skip);
+        assert_eq!(partner(&station).as_deref(), Some("W3CCC"), "as rearranged");
+        station.command(Command::Unqueue("W2BBB".into()));
+        station.command(Command::Skip);
+        assert!(station.qso.is_none() && !station.running);
     }
 
     #[test]
@@ -1494,12 +1541,34 @@ mod tests {
     }
 
     #[test]
-    fn automation_times_out() {
+    fn a_silent_station_is_given_up_and_automation_carries_on() {
         let (mut station, _played, _commands) = station("watchdog");
-        station.command(Command::Auto { cq: false, call: true });
-        station.touched = Instant::now() - Duration::from_secs(361);
         station.tick();
-        assert!(!station.auto.call);
+        station.command(Command::Auto { cq: true, call: false });
+        station.command(Command::Answer(heard(1, "CQ W9XYZ EM48")));
+        station.progressed = Instant::now() - Duration::from_secs(61);
+        station.tick();
+        assert_eq!(station.qso.as_ref().unwrap().step, Step::Tx1, "decodes get a chance first");
+        station.progressed = Instant::now() - Duration::from_secs(91);
+        station.tick();
+        assert_eq!(station.qso.as_ref().unwrap().step, Step::Cq);
+        assert!(station.auto.cq && station.auto.skipped("W9XYZ", unix_ms()));
+    }
+
+    #[test]
+    fn auto_call_prefers_those_who_hear_us_only_if_asked() {
+        for (prefer, first) in [(true, "N0AAA"), (false, "W9XYZ")] {
+            let (mut station, _played, _commands) = station(if prefer { "prefer" } else { "noprefer" });
+            station.tick();
+            station.config.filter.prefer_heard = prefer;
+            station.command(Command::Auto { cq: false, call: true });
+            station.heard.add("N0AAA", "20m", "FT4", unix_ms() / 1000);
+            let now = unix_ms() / 7_500;
+            let mut weak = heard(now, "CQ N0AAA DM79");
+            weak.snr = -20.0;
+            station.decoded(Proto::Ft4, now * 7_500, vec![heard(now, "CQ W9XYZ EM48"), weak], Duration::ZERO);
+            assert_eq!(partner(&station).as_deref(), Some(first));
+        }
     }
 
     /// Closing the window drops the handle; that has to end the station.

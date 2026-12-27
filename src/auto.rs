@@ -55,7 +55,8 @@ pub struct Filter {
     /// Calls never to work, separated by spaces or commas; `XX*` is a prefix.
     pub ignore: String,
     /// Transmissions of one message before giving up, under automation.
-    pub retries: u32,
+    /// Auto Call answers those who have heard us before anyone else.
+    pub prefer_heard: bool,
 }
 
 impl Default for Filter {
@@ -67,7 +68,7 @@ impl Default for Filter {
             only_new_entity: false,
             only_new_grid: false,
             ignore: String::new(),
-            retries: 5,
+            prefer_heard: true,
         }
     }
 }
@@ -83,7 +84,7 @@ impl Filter {
             only_new_entity: flag("only_new_entity"),
             only_new_grid: flag("only_new_grid"),
             ignore: get("ignore").unwrap_or_default(),
-            retries: get("retries").and_then(|v| v.parse().ok()).unwrap_or(d.retries),
+            prefer_heard: get("prefer_heard").map_or(d.prefer_heard, |v| v == "true"),
         }
     }
 
@@ -94,7 +95,7 @@ impl Filter {
         set("only_new_entity", self.only_new_entity.to_string());
         set("only_new_grid", self.only_new_grid.to_string());
         set("ignore", self.ignore.clone());
-        set("retries", self.retries.to_string());
+        set("prefer_heard", self.prefer_heard.to_string());
     }
 
     pub fn ignores(&self, call: &str) -> bool {
@@ -139,7 +140,6 @@ pub struct Waiting<L> {
     pub call: String,
     /// The decode it was last heard in.
     pub line: L,
-    pub rank: Rank,
     /// Put there by the operator, so worked even with automation off.
     pub manual: bool,
     heard: u64,
@@ -166,15 +166,30 @@ impl<L: Clone> Auto<L> {
         self.cq || self.call
     }
 
-    pub fn wait(&mut self, call: &str, line: L, rank: Rank, manual: bool, now: u64) {
+    /// Join the back of the line, or be heard again. The operator's picks go
+    /// to the front, in the order picked.
+    pub fn wait(&mut self, call: &str, line: L, manual: bool, now: u64) {
         match self.queue.iter_mut().find(|w| w.call == call) {
             Some(w) => {
                 w.line = line;
-                w.rank = rank;
-                w.manual |= manual;
                 w.heard = now;
             }
-            None => self.queue.push(Waiting { call: call.into(), line, rank, manual, heard: now }),
+            None => self.queue.push(Waiting { call: call.into(), line, manual: false, heard: now }),
+        }
+        if manual && let Some(at) = self.queue.iter().position(|w| w.call == call) {
+            let mut w = self.queue.remove(at);
+            w.manual = true;
+            let front = self.queue.iter().take_while(|w| w.manual).count();
+            self.queue.insert(front, w);
+        }
+    }
+
+    /// Move one station to where another is.
+    pub fn move_to(&mut self, call: &str, target: &str) {
+        let place = |c: &str| self.queue.iter().position(|w| w.call == c);
+        if let (Some(from), Some(to)) = (place(call), place(target)) {
+            let w = self.queue.remove(from);
+            self.queue.insert(to, w);
         }
     }
 
@@ -186,14 +201,12 @@ impl<L: Clone> Auto<L> {
         self.queue.retain(|w| w.manual || now.saturating_sub(w.heard) < QUEUE_MS);
     }
 
-    /// The operator's picks in order, then, under automation, the best caller.
-    pub fn next(&mut self, now: u64) -> Option<Waiting<L>> {
+    /// The first in line that may be worked now: the operator's picks always,
+    /// the others under automation or while working through the line.
+    pub fn next(&mut self, now: u64, running: bool) -> Option<Waiting<L>> {
         self.expire(now);
-        let at = self.queue.iter().position(|w| w.manual).or_else(|| {
-            let on = self.on();
-            let free = |w: &Waiting<L>| on && !self.skipped(&w.call, now);
-            self.queue.iter().enumerate().filter(|(_, w)| free(w)).max_by_key(|(_, w)| w.rank).map(|(i, _)| i)
-        })?;
+        let all = running || self.on();
+        let at = self.queue.iter().position(|w| w.manual || (all && !self.skipped(&w.call, now)))?;
         Some(self.queue.remove(at))
     }
 
@@ -263,17 +276,22 @@ mod tests {
     #[test]
     fn queue_order_skipping_and_expiry() {
         let mut a: Auto<u8> = Auto::default();
-        a.wait("WEAK", 0, Tags::default().rank(-20), false, 0);
-        a.wait("LOUD", 0, Tags::default().rank(0), false, 0);
-        assert!(a.next(1).is_none(), "nothing is worked unasked with automation off");
-        a.wait("PICKED", 0, Tags::default().rank(-24), true, 1);
-        assert_eq!(a.next(2).unwrap().call, "PICKED");
-        a.cq = true;
-        assert_eq!(a.next(3).unwrap().call, "LOUD");
-        a.give_up("WEAK", 3);
-        a.wait("WEAK", 0, Tags::default().rank(-20), false, 4);
-        assert!(a.next(5).is_none());
-        a.wait("OLD", 0, Tags::default().rank(0), false, 0);
-        assert!(a.next(QUEUE_MS + 1).is_none());
+        let order = |a: &Auto<u8>| a.queue.iter().map(|w| w.call.clone()).collect::<Vec<_>>();
+        for call in ["FIRST", "SECOND", "THIRD"] {
+            a.wait(call, 0, false, 0);
+        }
+        assert!(a.next(1, false).is_none(), "nothing is worked unasked");
+        a.wait("FIRST", 1, false, 1);
+        assert_eq!(order(&a), ["FIRST", "SECOND", "THIRD"], "calling again keeps the place");
+        a.move_to("THIRD", "FIRST");
+        assert_eq!(order(&a), ["THIRD", "FIRST", "SECOND"]);
+        a.wait("SECOND", 0, true, 1);
+        assert_eq!(a.next(2, false).unwrap().call, "SECOND", "a pick goes first");
+        assert_eq!(a.next(3, true).unwrap().call, "THIRD", "then the line in order");
+        a.give_up("FIRST", 3);
+        a.wait("FIRST", 0, false, 4);
+        assert!(a.next(5, true).is_none());
+        a.wait("OLD", 0, false, 0);
+        assert!(a.next(QUEUE_MS + 1, true).is_none());
     }
 }

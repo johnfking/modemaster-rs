@@ -19,7 +19,8 @@ pub struct Config {
     pub output: String,
     pub tx_hz: f32,
     pub level: f32,
-    pub watchdog_min: u32,
+    /// Seconds a station being worked has to move the contact on.
+    pub watchdog_s: u32,
     pub log_path: PathBuf,
     pub wsjtx_log: Option<PathBuf>,
     pub cty: Option<PathBuf>,
@@ -110,7 +111,7 @@ impl Config {
             output: get("output_device", "-", "DAX TX"),
             tx_hz: number("tx_hz", 1500.0),
             level: number("level", 0.5),
-            watchdog_min: number("watchdog", 6.0) as u32,
+            watchdog_s: (number("watchdog_s", 60.0) as u32).clamp(15, 300),
             log_path: local.join("wsjtz-rs").join("log.adi"),
             wsjtx_log: Some(wsjtx.join("wsjtx_log.adi")),
             cty: [wsjtx.join("cty.dat"), r"D:\WSJT\wsjtz\share\wsjtx\cty.dat".into(), r"C:\WSJT\wsjtx\share\wsjtx\cty.dat".into()]
@@ -152,7 +153,7 @@ impl Config {
         storage.set_string("output_device", self.output.clone());
         storage.set_string("tx_hz", self.tx_hz.to_string());
         storage.set_string("level", self.level.to_string());
-        storage.set_string("watchdog", self.watchdog_min.to_string());
+        storage.set_string("watchdog_s", self.watchdog_s.to_string());
         self.filter.save(|key, value| storage.set_string(key, value));
         storage.set_string("hop_bands", self.hop_bands.clone());
         storage.set_string("hop_min", self.hop_min.to_string());

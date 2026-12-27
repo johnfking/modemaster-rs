@@ -148,8 +148,9 @@ impl App {
             ui.checkbox(&mut draft.auto_tx, "Find Clear Spot");
             ui.label("Audio Level");
             ui.add(egui::Slider::new(&mut draft.level, 0.05..=1.0).show_value(true));
-            ui.label("Watchdog Minutes");
-            ui.add(egui::DragValue::new(&mut draft.watchdog_min).clamp_range(1..=240));
+            ui.label("Watchdog");
+            ui.add(egui::DragValue::new(&mut draft.watchdog_s).clamp_range(15..=300).suffix(" s"))
+                .on_hover_text("Give up on a station that has not moved the contact on for this long.");
         });
         ui.horizontal_wrapped(|ui| {
             ui.label("CQ To");
@@ -175,7 +176,7 @@ impl App {
                 ui.weak(format!("Next Hop {}:{:02}", s / 60, s % 60));
             }
             if let Some(s) = view.watchdog_in {
-                ui.weak(format!("| Watchdog {}:{:02}", s / 60, s % 60));
+                ui.weak(format!("| Gives Up In {s} s"));
             }
         });
         ui.horizontal_wrapped(|ui| {
@@ -354,11 +355,8 @@ impl App {
                 let r = ui.add(egui::TextEdit::singleline(&mut f.ignore).hint_text("K1ABC, UA*").desired_width(220.0));
                 editing |= r.has_focus();
             });
-            ui.horizontal(|ui| {
-                ui.label("Give Up After");
-                ui.add(egui::DragValue::new(&mut f.retries).clamp_range(2..=20));
-                ui.label("Tries With No Reply");
-            });
+            ui.checkbox(&mut f.prefer_heard, "Answer Stations That Hear Me First")
+                .on_hover_text("Those tagged Hears Me: they called or reported you, or PSK Reporter says they heard you.");
             ui.separator();
             ui.label(RichText::new("Band Hopping (Retunes The Transmit Slice)").strong());
             ui.horizontal_wrapped(|ui| {
@@ -454,47 +452,60 @@ impl App {
         }
     }
 
-    /// Callers waiting their turn. A double click works one after the present
-    /// contact, or at once when there is none.
+    /// Callers in the order they will be worked. Drag to rearrange; a double
+    /// click moves one to the front, or starts on it when nothing is going on.
     fn pileup_window(&mut self, ctx: &egui::Context) {
-        let (queue, partner) = {
+        let (queue, partner, running) = {
             let view = self.station.view.lock().unwrap();
-            (view.queue.clone(), view.partner.clone())
+            (view.queue.clone(), view.partner.clone(), view.running)
         };
         if queue.is_empty() {
             return;
         }
         let mut commands = Vec::new();
         egui::Window::new("Pileup Waiting Room").default_pos([720.0, 170.0]).resizable(false).show(ctx, |ui| {
-            ui.weak(match &partner {
-                Some(call) => format!("Double-Click To Work After {call}"),
-                None => "Double-Click To Work".to_string(),
-            });
+            let busy = partner.is_some() || running;
+            ui.weak(if busy { "Worked In This Order. Drag To Rearrange, Double-Click For Next." } else { "Double-Click To Work. Drag To Rearrange." });
+            if let Some(call) = &partner {
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new(format!("Working {call}")).strong());
+                    if ui.small_button("Skip").on_hover_text("Give up and take the next.").clicked() {
+                        commands.push(Command::Skip);
+                    }
+                });
+            }
+            ui.separator();
             egui::ScrollArea::vertical().max_height(220.0).show(ui, |ui| {
-                for w in &queue {
-                    ui.horizontal(|ui| {
+                for (place, w) in queue.iter().enumerate() {
+                    let row = ui.horizontal(|ui| {
+                        ui.monospace(format!("{:>2}.", place + 1));
                         let country = w.line.tags.entity.as_deref().unwrap_or("");
                         let text = format!("{:>3.0}  {:<22} {country}", w.line.snr, w.line.text);
                         let mut text = RichText::new(text).monospace();
                         if w.manual {
                             text = text.strong().color(Color32::from_rgb(90, 240, 255));
                         }
-                        if ui.selectable_label(w.manual, text).double_clicked() {
-                            commands.push(match partner {
-                                Some(_) => Command::Queue(w.line.clone()),
-                                None => Command::Answer(w.line.clone()),
-                            });
+                        let label = ui.selectable_label(false, text).interact(Sense::click_and_drag());
+                        label.dnd_set_drag_payload(w.call.clone());
+                        if label.double_clicked() {
+                            commands.push(if busy { Command::Queue(w.line.clone()) } else { Command::Answer(w.line.clone()) });
                         }
-                        if w.manual {
-                            ui.label("Next");
-                        }
-                        if partner.is_some() && ui.small_button("Now").on_hover_text("Leave the present contact for this one.").clicked() {
-                            commands.push(Command::Answer(w.line.clone()));
-                        }
-                        if ui.small_button("Remove").clicked() {
+                        if ui.small_button("Skip").on_hover_text("Take out of the line.").clicked() {
                             commands.push(Command::Unqueue(w.call.clone()));
                         }
                     });
+                    // Dropping on a row takes its place.
+                    // (The row's own response never counts the pointer as over it
+                    // while something is being dragged, so ask about its area.)
+                    if ui.rect_contains_pointer(row.response.rect) && egui::DragAndDrop::has_any_payload(ui.ctx()) {
+                        let line = Stroke::new(2.0_f32, Color32::from_rgb(250, 215, 80));
+                        ui.painter().hline(row.response.rect.x_range(), row.response.rect.top(), line);
+                        if ui.input(|i| i.pointer.any_released())
+                            && let Some(from) = egui::DragAndDrop::take_payload::<String>(ui.ctx())
+                        {
+                            commands.push(Command::Reorder(from.as_ref().clone(), w.call.clone()));
+                        }
+                    }
                 }
             });
         });
@@ -683,6 +694,9 @@ impl App {
                 ui.horizontal(|ui| {
                     ui.label(RichText::new("Working").strong());
                     call_link(ui, call);
+                    if ui.small_button("Skip").on_hover_text("Give up on this station and take the next.").clicked() {
+                        self.station.send(Command::Skip);
+                    }
                 });
             }
             None => {
@@ -1085,11 +1099,6 @@ impl eframe::App for App {
     fn update(&mut self, ctx: &egui::Context, _: &mut eframe::Frame) {
         if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
             self.station.send(Command::Halt);
-        }
-        // A click or a key press shows the operator is here; moving the mouse does not.
-        let acted = ctx.input(|i| i.pointer.any_pressed() || i.events.iter().any(|e| matches!(e, egui::Event::Key { pressed: true, .. })));
-        if acted {
-            self.station.send(Command::Touch);
         }
         self.editing = false;
         // Nothing can be sent without a callsign, so ask for it.
