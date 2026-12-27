@@ -852,13 +852,12 @@ impl App {
                     *show = Show::default();
                 }
             });
+            if show.wants & WANT_POTA != 0 {
+                let status = self.station.view.lock().unwrap().pota_status.clone();
+                ui.weak(if status.is_empty() { "Fetching POTA Spots..." } else { &status });
+            }
             ui.weak("Your transmissions, your QSO and anyone calling you always show.");
         });
-        // Outside the fold, so that it can be seen with the boxes put away.
-        if self.draft.show.wants & WANT_POTA != 0 {
-            let status = self.station.view.lock().unwrap().pota_status.clone();
-            ui.weak(if status.is_empty() { "Fetching POTA Spots..." } else { &status });
-        }
     }
 
     fn decode_list(&mut self, ui: &mut egui::Ui) {
