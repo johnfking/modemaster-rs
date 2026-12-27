@@ -247,9 +247,10 @@ impl Qso {
             self.advance(&p.payload, *snr);
             return Outcome::default();
         }
-        // They moved on to someone else.
+        // Once logged, their turning to someone else ends it. Before that we
+        // keep calling, and the watchdog decides when to give up.
         let elsewhere = messages.iter().any(|(p, _)| from_partner(p) && p.to.is_some() && !mine(p));
-        Outcome { log: None, finished: elsewhere }
+        Outcome { log: None, finished: elsewhere && self.logged }
     }
 
     /// Call after each of our transmissions.
@@ -326,10 +327,11 @@ mod tests {
     }
 
     #[test]
-    fn stops_when_the_partner_answers_someone_else() {
+    fn keeps_calling_when_the_partner_answers_someone_else() {
         let mut q = Qso::answer("W9XYZ", "EM48", &parse("CQ K1ABC FN42").unwrap(), -5, 100);
         assert!(!q.heard(&[], 115).finished);
-        assert!(q.heard(&rx("N0AAA K1ABC -10", -5), 145).finished);
+        assert!(!q.heard(&rx("N0AAA K1ABC -10", -5), 145).finished);
+        assert_eq!(q.step, Step::Tx1);
     }
 
     #[test]

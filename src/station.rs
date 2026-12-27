@@ -1440,7 +1440,10 @@ mod tests {
         hear(&mut station, &["K1ABC W9XYZ 73"]);
         assert_eq!(partner(&station).as_deref(), Some("N0AAA"), "the queued caller is next");
         hear(&mut station, &["W5ZZZ N0AAA -03"]);
-        assert_eq!(station.qso.as_ref().unwrap().step, Step::Cq, "back to CQ when they go elsewhere");
+        assert_eq!(partner(&station).as_deref(), Some("N0AAA"), "stay with them while they are elsewhere");
+        station.progressed = Instant::now() - Duration::from_secs(61);
+        hear(&mut station, &["W5ZZZ N0AAA -03"]);
+        assert_eq!(station.qso.as_ref().unwrap().step, Step::Cq, "back to CQ when the watchdog runs out");
     }
 
     #[test]
@@ -1482,6 +1485,18 @@ mod tests {
         station.command(Command::Unqueue("W9XYZ".into()));
         station.command(Command::Drop);
         assert!(station.qso.is_none() && room(&station).is_empty() && !station.running);
+    }
+
+    #[test]
+    fn auto_call_stays_with_a_station_that_answers_another() {
+        let (mut station, _played, _commands) = station("stay");
+        station.command(Command::Auto { cq: false, call: true });
+        hear(&mut station, &["CQ W9XYZ EM48"]);
+        hear(&mut station, &["N0AAA W9XYZ -05", "CQ K2DEF FN20"]);
+        assert_eq!(partner(&station).as_deref(), Some("W9XYZ"));
+        station.progressed = Instant::now() - Duration::from_secs(61);
+        hear(&mut station, &["N0AAA W9XYZ RR73", "CQ K2DEF FN20"]);
+        assert_eq!(partner(&station).as_deref(), Some("K2DEF"), "the watchdog moves on");
     }
 
     #[test]
