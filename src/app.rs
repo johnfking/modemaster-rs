@@ -11,6 +11,7 @@ use crate::band::Proto;
 use crate::config::Config;
 use crate::log::{self, Entry};
 use crate::slot::hhmmss;
+use crate::seq::Step;
 use crate::station::{self, Command, Handle, Line};
 use crate::style::{Kind, KINDS};
 use crate::waterfall::MAX_HZ;
@@ -26,6 +27,12 @@ pub struct App {
     show_filters: bool,
     show_log: bool,
     show_colors: bool,
+    /// The decode the operator clicked on.
+    selected: Option<Line>,
+    /// A text field has the cursor, so changes are not applied yet.
+    editing: bool,
+    /// The frequency being typed in to add.
+    new_mhz: String,
     /// The log window's contents, and the log version they were read at.
     log: Option<(u64, Vec<Entry>)>,
     search: String,
@@ -43,6 +50,9 @@ impl App {
             show_filters: false,
             show_log: false,
             show_colors: false,
+            selected: None,
+            editing: false,
+            new_mhz: String::new(),
             log: None,
             search: String::new(),
         }
@@ -71,43 +81,40 @@ impl App {
             ui.add(egui::ProgressBar::new(into).desired_width(120.0));
             ui.separator();
             match view.radio.tx_slice() {
-                Some(s) => ui.label(RichText::new(format!("{:.4} MHz {}", s.mhz, s.mode)).monospace()),
-                None => ui.colored_label(Color32::LIGHT_RED, if view.radio.connected { "No TX Slice" } else { "Radio Not Connected" }),
-            };
+                Some(s) => {
+                    let shown = format!("{:.4} MHz {}", s.mhz, s.mode);
+                    let choices = log::band_for(s.mhz).map(|b| draft.choices(b)).unwrap_or_default();
+                    if choices.is_empty() {
+                        ui.label(RichText::new(shown).monospace());
+                    } else {
+                        egui::ComboBox::from_id_source("dial").width(170.0).selected_text(RichText::new(shown).monospace()).show_ui(ui, |ui| {
+                            for mhz in choices {
+                                let on = (mhz - s.mhz).abs() < 0.0005;
+                                if ui.selectable_label(on, RichText::new(format!("{mhz:.4} MHz")).monospace()).clicked() && !on {
+                                    self.station.send(Command::Tune(mhz));
+                                }
+                            }
+                        });
+                    }
+                }
+                None => {
+                    ui.colored_label(Color32::LIGHT_RED, if view.radio.connected { "No TX Slice" } else { "Radio Not Connected" });
+                }
+            }
         });
         ui.horizontal(|ui| {
             ui.label("Band");
             let dial = view.radio.tx_slice().map(|s| s.mhz);
             let band = dial.and_then(log::band_for);
             ui.add_enabled_ui(dial.is_some(), |ui| {
-                for &(name, mhz) in draft.proto.dials() {
+                for &(name, ..) in Proto::Ft8.dials() {
+                    let Some(&mhz) = draft.choices(name).first() else { continue };
                     let button = ui.selectable_label(band == Some(name), name);
                     if button.on_hover_text(format!("{mhz:.4} MHz")).clicked() {
                         self.station.send(Command::Band(name));
                     }
                 }
             });
-        });
-        ui.horizontal(|ui| {
-            let mut field = |ui: &mut egui::Ui, label: &str, text: &mut String, width: f32| {
-                ui.label(label);
-                let r = ui.add(egui::TextEdit::singleline(text).desired_width(width));
-                editing |= r.has_focus();
-            };
-            field(ui, "Call", &mut draft.my_call, 70.0);
-            field(ui, "Grid", &mut draft.my_grid, 60.0);
-            field(ui, "Radio", &mut draft.radio, 110.0);
-            ui.label("Input");
-            let list = egui::ComboBox::from_id_source("device").width(220.0).selected_text(&draft.input).show_ui(ui, |ui| {
-                for name in &self.devices {
-                    if ui.selectable_label(name.contains(&draft.input), name).clicked() {
-                        draft.input = name.clone();
-                    }
-                }
-            });
-            if list.response.clicked() {
-                self.devices = audio::input_devices();
-            }
         });
         ui.horizontal(|ui| {
             if ui.button("Call CQ").clicked() {
@@ -212,22 +219,69 @@ impl App {
         ui.weak(format!("{}  |  Clock: {ntp}, Median DT {dt}  |  Call/Band Pairs Logged: {}", view.status, view.log_count))
             .on_hover_text(view.log_path.display().to_string());
         drop(view);
-        if !editing {
-            self.draft.my_call = self.draft.my_call.trim().to_uppercase();
-            self.draft.my_grid = self.draft.my_grid.trim().to_string();
-            self.draft.cq_to = self.draft.cq_to.trim().to_uppercase();
-            self.apply();
-        }
+        self.editing |= editing;
     }
 
     fn filters_window(&mut self, ctx: &egui::Context) {
-        let (has_cty, udp_error, psk_waiting) = {
+        let (has_cty, udp_error, psk_waiting, spot_status) = {
             let view = self.station.view.lock().unwrap();
-            (view.has_cty, view.udp_error.clone(), view.psk_waiting)
+            (view.has_cty, view.udp_error.clone(), view.psk_waiting, view.spot_status.clone())
         };
         let draft = &mut self.draft;
         let mut editing = false;
-        egui::Window::new("Settings").open(&mut self.show_filters).resizable(false).show(ctx, |ui| {
+        let devices = &mut self.devices;
+        let new_mhz = &mut self.new_mhz;
+        egui::Window::new("Settings").open(&mut self.show_filters).resizable(false).vscroll(true).default_height(760.0).show(ctx, |ui| {
+            ui.label(RichText::new("Station").strong());
+            egui::Grid::new("station").num_columns(2).spacing([12.0, 4.0]).show(ui, |ui| {
+                let mut field = |ui: &mut egui::Ui, label: &str, text: &mut String| {
+                    ui.label(label);
+                    editing |= ui.add(egui::TextEdit::singleline(text).desired_width(220.0)).has_focus();
+                    ui.end_row();
+                };
+                field(ui, "Callsign", &mut draft.my_call);
+                field(ui, "Grid", &mut draft.my_grid);
+                field(ui, "Radio Address", &mut draft.radio);
+                ui.label("Audio Input");
+                let list = egui::ComboBox::from_id_source("device").width(220.0).selected_text(&draft.input).show_ui(ui, |ui| {
+                    for name in devices.iter() {
+                        if ui.selectable_label(name.contains(&draft.input), name).clicked() {
+                            draft.input = name.clone();
+                        }
+                    }
+                });
+                if list.response.clicked() {
+                    *devices = audio::input_devices();
+                }
+                ui.end_row();
+            });
+            ui.separator();
+            ui.label(RichText::new("Extra Frequencies").strong());
+            let mut removed = None;
+            for (i, (proto, mhz)) in draft.freqs.iter().enumerate() {
+                ui.horizontal(|ui| {
+                    ui.monospace(format!("{}  {mhz:.4} MHz  {}", proto.label(), log::band_for(*mhz).unwrap_or("")));
+                    if ui.small_button("Remove").clicked() {
+                        removed = Some(i);
+                    }
+                });
+            }
+            if let Some(i) = removed {
+                draft.freqs.remove(i);
+            }
+            ui.horizontal(|ui| {
+                let r = ui.add(egui::TextEdit::singleline(new_mhz).hint_text("MHz").desired_width(90.0));
+                editing |= r.has_focus();
+                let typed = new_mhz.trim().parse::<f64>().ok().filter(|m| log::band_for(*m).is_some());
+                // Added for the mode that is selected now.
+                if ui.add_enabled(typed.is_some(), egui::Button::new(format!("Add For {}", draft.proto.label()))).clicked() {
+                    if let Some(mhz) = typed {
+                        draft.freqs.push((draft.proto, mhz));
+                        new_mhz.clear();
+                    }
+                }
+            });
+            ui.separator();
             let f = &mut draft.filter;
             ui.label(RichText::new("Auto Call Answers A CQ Only If").strong());
             ui.horizontal(|ui| {
@@ -297,13 +351,15 @@ impl App {
             ui.separator();
             ui.label(RichText::new("PSK Reporter").strong());
             ui.checkbox(&mut draft.psk_on, "Publish What I Hear, Under My Call And Grid");
+            ui.checkbox(&mut draft.psk_query, "Ask Who Hears Me, Every 5 Minutes (Sends My Call)");
+            if !spot_status.is_empty() {
+                ui.weak(&spot_status);
+            }
             if draft.psk_on {
                 ui.weak(format!("Stations Waiting: {psk_waiting} (Sent Every 5 Minutes)"));
             }
         });
-        if !editing {
-            self.apply();
-        }
+        self.editing |= editing;
     }
 
     fn colors_window(&mut self, ctx: &egui::Context) {
@@ -331,7 +387,6 @@ impl App {
                 *styles = Default::default();
             }
         });
-        self.apply();
     }
 
     fn waterfall_panel(&mut self, ui: &mut egui::Ui) {
@@ -384,7 +439,47 @@ impl App {
     }
 
     /// Just the current exchange: what we sent, what was sent to us, and the partner.
+    /// The station a function key or the start button acts on, and the buttons.
+    fn keys_panel(&mut self, ui: &mut egui::Ui) {
+        let (partner, can_log) = {
+            let view = self.station.view.lock().unwrap();
+            (view.partner.clone(), view.can_log)
+        };
+        let picked = self.selected.as_ref().and_then(|l| Some((l.clone(), seq::parse(&l.text)?.from)));
+        match (&partner, &picked) {
+            (Some(p), _) => ui.label(format!("Keys Go To {p}")),
+            (None, Some((_, call))) => ui.label(format!("Selected: {call}")),
+            (None, None) => ui.weak("Click A Station To Select It"),
+        };
+        if let Some((line, call)) = &picked {
+            if partner.as_ref() != Some(call) && ui.button(RichText::new(format!("Start Contact With {call}")).strong()).clicked() {
+                self.station.send(Command::Answer(line.clone()));
+            }
+        }
+        let target = partner.is_some() || picked.is_some();
+        let line = picked.map(|p| p.0);
+        egui::Grid::new("keys").num_columns(2).spacing([6.0, 4.0]).show(ui, |ui| {
+            for (i, &(key, label, step)) in KEYS.iter().enumerate() {
+                let enabled = target || step == Step::Cq;
+                let button = egui::Button::new(format!("F{}  {label}", i + 1)).min_size(egui::vec2(130.0, 22.0));
+                let pressed = ui.input(|i| i.key_pressed(key));
+                if ui.add_enabled(enabled, button).clicked() || (enabled && pressed) {
+                    self.station.send(Command::Send(step, line.clone()));
+                }
+                if i % 2 == 1 {
+                    ui.end_row();
+                }
+            }
+            let button = egui::Button::new("F7  Log QSO").min_size(egui::vec2(130.0, 22.0));
+            let pressed = ui.input(|i| i.key_pressed(egui::Key::F7));
+            if ui.add_enabled(can_log, button).clicked() || (can_log && pressed) {
+                self.station.send(Command::LogNow);
+            }
+        });
+    }
+
     fn contact_panel(&mut self, ui: &mut egui::Ui) {
+        egui::TopBottomPanel::bottom("manual").show_inside(ui, |ui| self.keys_panel(ui));
         let view = self.station.view.lock().unwrap();
         let me = &self.config.my_call;
         match &view.partner {
@@ -456,6 +551,8 @@ impl App {
         let me = self.config.my_call.as_str();
         let partner = view.partner.as_deref();
         let styles = &self.config.styles;
+        let chosen = self.selected.as_ref().map(|l| (l.start_ms, l.text.as_str()));
+        let mut select: Option<Line> = None;
 
         // A break is drawn wherever a new period starts.
         let mut rows: Vec<Row> = Vec::with_capacity(view.lines.len() + 200);
@@ -478,8 +575,8 @@ impl App {
             .column(Column::exact(36.0))
             .column(Column::exact(42.0))
             .column(Column::exact(46.0))
-            .column(Column::initial(230.0).at_least(150.0).resizable(true).clip(true))
-            .column(Column::initial(130.0).at_least(60.0).resizable(true).clip(true))
+            .column(Column::initial(200.0).at_least(150.0).resizable(true).clip(true))
+            .column(Column::initial(105.0).at_least(60.0).resizable(true).clip(true))
             .column(Column::remainder().clip(true))
             .header(height, |mut header| {
                 for name in HEADINGS {
@@ -533,6 +630,11 @@ impl App {
                             if let Some(fill) = fill {
                                 ui.painter().rect_filled(area, 0.0, fill);
                             }
+                            if chosen == Some((line.start_ms, line.text.as_str())) {
+                                let edge = Stroke::new(1.5_f32, Color32::WHITE);
+                                ui.painter().hline(area.x_range(), area.top() + 1.0, edge);
+                                ui.painter().hline(area.x_range(), area.bottom() - 1.0, edge);
+                            }
                             // A bright edge groups the rows of the present QSO.
                             if current && column == 0 {
                                 ui.painter().rect_filled(Rect::from_min_size(area.min, egui::vec2(4.0, area.height())), 0.0, Color32::from_rgb(90, 240, 255));
@@ -555,6 +657,9 @@ impl App {
                         return;
                     }
                     let response = row.response();
+                    if response.clicked() {
+                        select = Some(line.clone());
+                    }
                     if response.double_clicked() {
                         action = Some(Command::Answer(line.clone()));
                     }
@@ -577,6 +682,9 @@ impl App {
                 });
             });
         drop(view);
+        if select.is_some() {
+            self.selected = select;
+        }
         if let Some(command) = action {
             self.station.send(command);
         }
@@ -586,6 +694,16 @@ impl App {
         }
     }
 }
+
+/// The function keys, in order from F1.
+const KEYS: [(egui::Key, &str, Step); 6] = [
+    (egui::Key::F1, "Grid", Step::Tx1),
+    (egui::Key::F2, "Report", Step::Tx2),
+    (egui::Key::F3, "Roger + Report", Step::Tx3),
+    (egui::Key::F4, "RR73", Step::Tx4),
+    (egui::Key::F5, "73", Step::Tx5),
+    (egui::Key::F6, "CQ", Step::Cq),
+];
 
 enum Row<'a> {
     Break(u64, Option<&'static str>),
@@ -613,6 +731,9 @@ fn kinds_of(line: &Line, me: &str, partner: Option<&str>) -> Vec<Kind> {
         kinds.push(Kind::Cq);
     }
     let tags = &line.tags;
+    if tags.heard_me {
+        kinds.push(Kind::HeardMe);
+    }
     if tags.worked {
         kinds.push(Kind::Worked);
         return kinds;
@@ -657,6 +778,11 @@ impl eframe::App for App {
         if acted {
             self.station.send(Command::Touch);
         }
+        self.editing = false;
+        // Nothing can be sent without a callsign, so ask for it.
+        if self.config.my_call.is_empty() && self.texture.is_none() {
+            self.show_filters = true;
+        }
         self.filters_window(ctx);
         self.log_window(ctx);
         self.colors_window(ctx);
@@ -668,6 +794,13 @@ impl eframe::App for App {
             .show(ctx, |ui| self.waterfall_panel(ui));
         egui::SidePanel::right("contact").default_width(310.0).min_width(220.0).show(ctx, |ui| self.contact_panel(ui));
         egui::CentralPanel::default().show(ctx, |ui| self.decode_list(ui));
+        // Text is applied once the cursor leaves it, not on every keystroke.
+        if !self.editing {
+            self.draft.my_call = self.draft.my_call.trim().to_uppercase();
+            self.draft.my_grid = self.draft.my_grid.trim().to_string();
+            self.draft.cq_to = self.draft.cq_to.trim().to_uppercase();
+            self.apply();
+        }
         // Keep the UTC clock moving even without audio.
         ctx.request_repaint_after(Duration::from_millis(200));
     }

@@ -13,11 +13,16 @@ const SKIP_MS: u64 = 30 * 60_000;
 /// How long after a contact a repeated report is treated as part of it.
 const RECENT_MS: u64 = 10 * 60_000;
 
+/// What makes one station more wanted than another, compared left to right.
+pub type Rank = (bool, bool, bool, bool, bool, bool, i32);
+
 /// How a station compares with the log.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Tags {
     /// Worked on this band.
     pub worked: bool,
+    /// Has heard us on this band and mode lately.
+    pub heard_me: bool,
     /// Never worked on any band.
     pub new_call: bool,
     pub new_entity: bool,
@@ -30,8 +35,8 @@ pub struct Tags {
 
 impl Tags {
     /// Bigger is more wanted.
-    pub fn rank(&self, snr: i32) -> (bool, bool, bool, bool, bool, i32) {
-        (!self.worked, self.new_entity, self.new_entity_band, self.new_grid, self.new_call, snr)
+    pub fn rank(&self, snr: i32) -> Rank {
+        (!self.worked, self.heard_me, self.new_entity, self.new_entity_band, self.new_grid, self.new_call, snr)
     }
 
 }
@@ -132,7 +137,7 @@ pub struct Waiting<L> {
     pub call: String,
     /// The decode it was last heard in.
     pub line: L,
-    pub rank: (bool, bool, bool, bool, bool, i32),
+    pub rank: Rank,
     /// Put there by the operator, so worked even with automation off.
     pub manual: bool,
     heard: u64,
@@ -159,7 +164,7 @@ impl<L: Clone> Auto<L> {
         self.cq || self.call
     }
 
-    pub fn wait(&mut self, call: &str, line: L, rank: (bool, bool, bool, bool, bool, i32), manual: bool, now: u64) {
+    pub fn wait(&mut self, call: &str, line: L, rank: Rank, manual: bool, now: u64) {
         match self.queue.iter_mut().find(|w| w.call == call) {
             Some(w) => {
                 w.line = line;

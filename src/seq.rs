@@ -104,6 +104,7 @@ pub enum Step {
     Tx5,
 }
 
+#[derive(Clone)]
 pub struct Qso {
     pub my_call: String,
     pub my_grid: String,
@@ -146,6 +147,15 @@ impl Qso {
     /// The contact is in the log already; finish it without logging it twice.
     pub fn already_logged(&mut self) {
         self.logged = true;
+    }
+
+    /// The operator says the contact is made: what to log, unless it already is.
+    pub fn log_now(&mut self) -> Option<Partner> {
+        if self.logged || self.partner.call.is_empty() {
+            return None;
+        }
+        self.logged = true;
+        Some(self.partner.clone())
     }
 
     /// The message for our next transmit period.

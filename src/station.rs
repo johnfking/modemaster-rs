@@ -22,6 +22,7 @@ use crate::radio::{self, Radio};
 use crate::seq::{self, Parsed, Partner, Qso, Step};
 use crate::slot::{hhmmss, Slot, SlotBuffer};
 use crate::spot;
+use crate::spots::{self, Heard, Report};
 use crate::tx::{self, Burst, Card, Transmitter};
 use crate::udp::{self, Udp};
 use crate::waterfall::Waterfall;
@@ -85,6 +86,10 @@ pub struct View {
     pub partner: Option<String>,
     /// Changes whenever a contact is logged.
     pub log_version: u64,
+    /// There is a contact that could still be logged by hand.
+    pub can_log: bool,
+    /// What the last PSK Reporter query found.
+    pub spot_status: String,
     /// Highest power and SWR of the present or last transmission.
     pub power: Option<f32>,
     pub swr: Option<f32>,
@@ -105,6 +110,13 @@ pub enum Command {
     Hop(bool),
     /// Go to this band's usual frequency for the mode in use.
     Band(&'static str),
+    /// Go to this dial frequency in MHz.
+    Tune(f64),
+    /// Send this message of the exchange, to the station being worked or, with
+    /// none, to the sender of this decode.
+    Send(Step, Option<Line>),
+    /// Log the present or last contact as it stands.
+    LogNow,
     /// The operator is at the window: restart the watchdog.
     Touch,
     Halt,
@@ -262,6 +274,13 @@ struct Station {
     /// A band change waiting for the transmitter to unkey.
     tune_to: Option<(&'static str, f64)>,
     keyed_since: Option<Instant>,
+    /// The contact last ended, and its parity, so that it can be resumed.
+    last: Option<(Qso, u64)>,
+    heard: Heard,
+    /// When to ask PSK Reporter next.
+    query_due: Instant,
+    spot_tx: Sender<(&'static str, Result<Vec<Report>, String>)>,
+    spot_rx: Receiver<(&'static str, Result<Vec<Report>, String>)>,
     /// Readings over the SWR limit in a row, and the last one counted.
     high_swr: (u32, Option<Instant>),
     peak_power: Option<f32>,
@@ -299,6 +318,7 @@ impl Station {
             }
         };
         let proto = config.proto;
+        let (spot_tx, spot_rx) = mpsc::channel();
         let tx_hz = config.tx_hz;
         let mut station = Self {
             config,
@@ -319,6 +339,11 @@ impl Station {
             band: None,
             tune_to: None,
             keyed_since: None,
+            last: None,
+            heard: Heard::default(),
+            query_due: Instant::now() + Duration::from_secs(10),
+            spot_tx,
+            spot_rx,
             high_swr: (0, None),
             peak_power: None,
             peak_swr: None,
@@ -384,7 +409,7 @@ impl Station {
                 // Stopping is always allowed.
                 udp::Request::Halt { after_current: false } => self.command(Command::Halt),
                 udp::Request::Halt { after_current: true } => {
-                    self.qso = None;
+                    self.end_qso();
                     self.auto.cq = false;
                     self.auto.call = false;
                     self.auto.queue.clear();
@@ -434,7 +459,7 @@ impl Station {
 
     /// Stop transmitting and everything that would start it again.
     fn halt(&mut self, why: Option<String>) {
-        self.qso = None;
+        self.end_qso();
         self.auto.cq = false;
         self.auto.call = false;
         self.auto.queue.clear();
@@ -518,7 +543,7 @@ impl Station {
                 self.auto.cq = cq;
                 self.auto.call = call;
                 if stop_cq && self.qso.as_ref().is_some_and(|q| q.step == Step::Cq) {
-                    self.qso = None;
+                    self.end_qso();
                 }
                 // With Auto Call too, look for someone to answer first.
                 if cq && !call && self.qso.is_none() {
@@ -526,21 +551,118 @@ impl Station {
                 }
             }
             Command::Hop(on) => self.hop_since = on.then(Instant::now),
-            Command::Band(band) => {
-                let dial = self.config.proto.dials().iter().find(|d| d.0 == band);
-                match (dial, self.mhz()) {
-                    (Some(&(band, mhz)), Some(_)) => {
-                        // Nothing carries over to the new band, least of all transmitting.
-                        self.halt(None);
-                        self.hop_since = None;
-                        self.tune_to = Some((band, mhz));
-                    }
-                    (None, _) => self.view.lock().unwrap().status = format!("No {} frequency for {band}", self.config.proto.label()),
-                    (_, None) => self.view.lock().unwrap().status = "No transmit slice to tune".into(),
-                }
-            }
+            Command::Band(band) => match self.config.choices(band).first() {
+                Some(&mhz) => self.go_to(mhz),
+                None => self.view.lock().unwrap().status = format!("No {} frequency for {band}", self.config.proto.label()),
+            },
+            Command::Tune(mhz) => self.go_to(mhz),
+            Command::Send(step, line) => self.send_step(step, line),
+            Command::LogNow => self.log_now(),
             Command::Touch => {}
         }
+    }
+
+    fn end_qso(&mut self) {
+        if let Some(q) = self.qso.take().filter(|q| q.step != Step::Cq) {
+            self.last = Some((q, self.parity));
+        }
+    }
+
+    /// A function key: send this message now, whatever the sequence says.
+    fn send_step(&mut self, step: Step, line: Option<Line>) {
+        if let Some(why) = self.not_ready() {
+            self.halt(Some(why));
+            return;
+        }
+        if step == Step::Cq {
+            self.end_qso();
+            self.start_cq();
+            return;
+        }
+        let working = self.qso.as_ref().filter(|q| q.step != Step::Cq).map(|q| q.partner.call.clone());
+        let picked = line.as_ref().and_then(|l| Some((l, seq::parse(&l.text)?))).filter(|(_, p)| p.from != self.config.my_call);
+        let Some(call) = working.clone().or_else(|| picked.as_ref().map(|(_, p)| p.from.clone())) else { return };
+        if working.is_none() {
+            let resumed = self.last.take_if(|(q, _)| q.partner.call == call);
+            match (resumed, &picked) {
+                (Some((q, parity)), _) => {
+                    self.qso = Some(q);
+                    self.parity = parity;
+                }
+                (None, Some((line, _))) => self.answer(line),
+                (None, None) => return,
+            }
+        }
+        if let Some(qso) = &mut self.qso {
+            // A report needs a number: how we last heard them.
+            if let Some((line, _)) = &picked {
+                qso.partner.sent.get_or_insert(line.snr.round() as i32);
+            }
+            qso.step = step;
+            self.sends = Default::default();
+        }
+    }
+
+    fn log_now(&mut self) {
+        let current = self.qso.as_mut().filter(|q| q.step != Step::Cq);
+        let partner = match current {
+            Some(q) => q.log_now(),
+            None => self.last.as_mut().and_then(|(q, _)| q.log_now()),
+        };
+        if let Some(partner) = partner {
+            self.write_log(&partner);
+        }
+    }
+
+    /// Ask PSK Reporter who hears us, no oftener than it allows.
+    fn query_spots(&mut self) {
+        while let Ok((mode, result)) = self.spot_rx.try_recv() {
+            let status = match result {
+                Ok(reports) => {
+                    reports.iter().for_each(|r| self.heard.add_report(r, mode));
+                    self.retag();
+                    let band = self.mhz().and_then(band_for).unwrap_or("");
+                    format!("Hearing You On {band} {mode}: {}", self.heard.count(band, mode, unix_ms() / 1000))
+                }
+                Err(e) => format!("PSK Reporter query failed: {e}"),
+            };
+            self.view.lock().unwrap().spot_status = status;
+        }
+        let c = &self.config;
+        if c.psk_query && c.my_call.len() >= 3 && Instant::now() >= self.query_due {
+            self.query_due = Instant::now() + spots::EVERY;
+            let (call, mode, out) = (c.my_call.clone(), c.proto.label(), self.spot_tx.clone());
+            std::thread::spawn(move || drop(out.send((mode, spots::query(&call, mode)))));
+        }
+    }
+
+    /// Bring the list and the queue up to date with what is now known to hear us.
+    fn retag(&mut self) {
+        let mode = self.config.proto.label();
+        let now = unix_ms() / 1000;
+        let heard = &self.heard;
+        let update = |line: &mut Line| {
+            if let (Some(band), Some(p)) = (line.band, seq::parse(&line.text)) {
+                line.tags.heard_me = !line.ours && heard.has(&p.from, band, mode, now);
+            }
+        };
+        self.view.lock().unwrap().lines.iter_mut().for_each(update);
+        for w in &mut self.auto.queue {
+            update(&mut w.line);
+            w.rank = w.line.tags.rank(w.line.snr.round() as i32);
+        }
+    }
+
+    /// Leave for another frequency. Nothing carries over, least of all transmitting.
+    fn go_to(&mut self, mhz: f64) {
+        let Some(band) = band_for(mhz) else { return };
+        if self.mhz().is_none() {
+            self.view.lock().unwrap().status = "No transmit slice to tune".into();
+            return;
+        }
+        self.halt(None);
+        self.hop_since = None;
+        self.tune_to = Some((band, mhz));
     }
 
     fn start_cq(&mut self) {
@@ -647,7 +769,7 @@ impl Station {
         if (to - mhz).abs() < 0.001 {
             return;
         }
-        self.qso = None;
+        self.end_qso();
         self.auto.queue.clear();
         self.retune(band, to);
         self.view.lock().unwrap().status = format!("Hopping to {band}");
@@ -801,6 +923,14 @@ impl Station {
                     };
                     line.tags = log.tags(&p.from, grid, band);
                 }
+                if let Some(band) = band {
+                    let now = start_ms / 1000;
+                    // Anyone addressing us has heard us.
+                    if p.to.as_deref() == Some(self.config.my_call.as_str()) {
+                        self.heard.add(&p.from, band, proto.label(), now);
+                    }
+                    line.tags.heard_me = self.heard.has(&p.from, band, proto.label(), now);
+                }
 
                 Some((p, line.snr.round() as i32))
             })
@@ -855,10 +985,10 @@ impl Station {
                     self.write_log(partner);
                 }
                 if outcome.finished || quiet {
-                    self.qso = None;
+                    self.end_qso();
                 } else if stuck {
                     self.auto.give_up(&call, now);
-                    self.qso = None;
+                    self.end_qso();
                     self.view.lock().unwrap().status = format!("No reply from {call}: moving on");
                 }
             }
@@ -903,6 +1033,7 @@ impl Station {
         }
         self.start_transmission();
         self.guard_swr();
+        self.query_spots();
         self.serve_udp();
         if let Some(psk) = &mut self.psk {
             psk.tick();
@@ -926,6 +1057,11 @@ impl Station {
         (view.power, view.swr) = (self.peak_power, self.peak_swr);
         view.partner = self.qso.as_ref().filter(|q| q.step != Step::Cq).map(|q| q.partner.call.clone());
         view.log_version = self.logged;
+        let unlogged = |q: &Qso| q.step != Step::Cq && !q.clone().log_now().is_none();
+        view.can_log = match self.qso.as_ref().filter(|q| q.step != Step::Cq) {
+            Some(q) => unlogged(q),
+            None => self.last.as_ref().is_some_and(|(q, _)| unlogged(q)),
+        };
         view.psk_waiting = self.psk.as_ref().map_or(0, Reporter::waiting);
         changed
     }
@@ -973,7 +1109,7 @@ impl Station {
         }
         // The last message is still playing; stop enabling further ones.
         if outcome.finished {
-            self.qso = None;
+            self.end_qso();
         }
     }
 }
@@ -1029,6 +1165,8 @@ mod tests {
             swr_guard: true,
             swr_limit: 2.5,
             styles: Default::default(),
+            psk_query: false,
+            freqs: Vec::new(),
         }
     }
 
@@ -1176,6 +1314,41 @@ mod tests {
         let (station, keys) = key_with_swr("swr-none", None, Duration::from_millis(3800));
         assert_eq!(keys, ["xmit 1", "xmit 0"]);
         assert!(station.view.lock().unwrap().error.as_deref().is_some_and(|e| e.starts_with("No power or SWR")));
+    }
+
+    #[test]
+    fn function_keys_drive_a_contact_by_hand() {
+        let (mut station, _played, _commands) = station("fkeys");
+        station.tick();
+        let picked = heard(1, "CQ W9XYZ EM48");
+        station.command(Command::Send(Step::Tx1, Some(picked.clone())));
+        assert_eq!(station.qso.as_ref().unwrap().message(), "W9XYZ K1ABC FN42");
+        station.command(Command::Send(Step::Tx3, None));
+        assert_eq!(station.qso.as_ref().unwrap().message(), "W9XYZ K1ABC R-07");
+        station.command(Command::Send(Step::Tx5, None));
+        station.command(Command::Halt);
+        assert!(station.qso.is_none());
+        // The same station again carries on the same contact.
+        station.command(Command::Send(Step::Tx4, Some(picked)));
+        assert_eq!(station.qso.as_ref().unwrap().message(), "W9XYZ K1ABC RR73");
+        station.command(Command::LogNow);
+        station.command(Command::LogNow);
+        let log = std::fs::read_to_string(&station.config.log_path).unwrap();
+        assert_eq!(log.matches("<call:5>W9XYZ").count(), 1, "{log}");
+    }
+
+    #[test]
+    fn those_who_hear_us_come_first() {
+        let (mut station, _played, _commands) = station("spots");
+        station.tick();
+        station.command(Command::Auto { cq: false, call: true });
+        station.heard.add("N0AAA", "20m", "FT4", unix_ms() / 1000);
+        let mut weak = heard(1, "CQ N0AAA DM79");
+        weak.snr = -20.0;
+        let now = unix_ms() / 7_500;
+        let lines = vec![heard(now, "CQ W9XYZ EM48"), Line { start_ms: now * 7_500, ..weak }];
+        station.decoded(Proto::Ft4, now * 7_500, lines, Duration::ZERO);
+        assert_eq!(partner(&station).as_deref(), Some("N0AAA"));
     }
 
     #[test]

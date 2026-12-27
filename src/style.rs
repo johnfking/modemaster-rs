@@ -9,6 +9,7 @@ pub enum Kind {
     CurrentQso,
     CallingMe,
     Worked,
+    HeardMe,
     NewDxcc,
     NewBandDxcc,
     NewGrid,
@@ -16,11 +17,12 @@ pub enum Kind {
     NewCall,
 }
 
-pub const KINDS: [Kind; 9] = [
+pub const KINDS: [Kind; 10] = [
     Kind::MyTx,
     Kind::CurrentQso,
     Kind::CallingMe,
     Kind::Worked,
+    Kind::HeardMe,
     Kind::NewDxcc,
     Kind::NewBandDxcc,
     Kind::NewGrid,
@@ -35,6 +37,7 @@ impl Kind {
             Kind::CurrentQso => "Current QSO",
             Kind::CallingMe => "Calling Me",
             Kind::Worked => "Worked",
+            Kind::HeardMe => "Hears Me",
             Kind::NewDxcc => "New DXCC",
             Kind::NewBandDxcc => "New Band DXCC",
             Kind::NewGrid => "New Grid",
@@ -69,6 +72,7 @@ impl Default for Styles {
             s(0, 110, 125, true),
             s(160, 35, 35, true),
             s(55, 55, 55, true),
+            s(20, 120, 80, true),
             s(140, 25, 140, true),
             s(95, 50, 125, true),
             s(160, 85, 10, true),
@@ -90,7 +94,7 @@ impl Styles {
     pub fn load(get: impl Fn(&str) -> Option<String>) -> Self {
         let mut styles = Self::default();
         for kind in KINDS {
-            let Some(saved) = get(&format!("style_{}", kind as usize)) else { continue };
+            let Some(saved) = get(&format!("style_{}", kind.label())) else { continue };
             let mut parts = saved.split(',');
             let color = parts.next().and_then(|c| u32::from_str_radix(c, 16).ok());
             let style = styles.get_mut(kind);
@@ -107,7 +111,7 @@ impl Styles {
         for kind in KINDS {
             let s = self.get(kind);
             let [r, g, b] = s.color;
-            set(&format!("style_{}", kind as usize), format!("{r:02x}{g:02x}{b:02x},{},{}", s.colored, s.tagged));
+            set(&format!("style_{}", kind.label()), format!("{r:02x}{g:02x}{b:02x},{},{}", s.colored, s.tagged));
         }
     }
 

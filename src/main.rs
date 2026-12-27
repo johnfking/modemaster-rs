@@ -25,6 +25,7 @@ mod style;
 mod record;
 mod slot;
 mod spot;
+mod spots;
 mod synth;
 mod waterfall;
 

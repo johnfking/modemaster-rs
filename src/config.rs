@@ -4,6 +4,7 @@ use std::path::PathBuf;
 
 use crate::auto::Filter;
 use crate::band::Proto;
+use crate::log::band_for;
 use crate::style::Styles;
 
 #[derive(Clone, PartialEq)]
@@ -30,6 +31,10 @@ pub struct Config {
     pub auto_tx: bool,
     /// Stop transmitting above this SWR.
     pub swr_guard: bool,
+    /// Ask PSK Reporter who has heard us.
+    pub psk_query: bool,
+    /// Frequencies the operator added to the usual ones, in MHz.
+    pub freqs: Vec<(Proto, f64)>,
     pub swr_limit: f32,
     /// Colors and tags of the activity list.
     pub styles: Styles,
@@ -42,6 +47,19 @@ pub struct Config {
     pub psk_on: bool,
 }
 
+/// `FT8:14.090000 FT4:7.047000`; anything outside the amateur bands is dropped.
+fn parse_freqs(saved: &str) -> Vec<(Proto, f64)> {
+    saved
+        .split_whitespace()
+        .filter_map(|item| {
+            let (mode, mhz) = item.split_once(':')?;
+            let proto = [Proto::Ft8, Proto::Ft4].into_iter().find(|p| p.label() == mode)?;
+            let mhz: f64 = mhz.parse().ok()?;
+            band_for(mhz).map(|_| (proto, mhz))
+        })
+        .collect()
+}
+
 fn ini_value(ini: &str, key: &str) -> Option<String> {
     ini.lines()
         .find_map(|l| l.strip_prefix(key)?.strip_prefix('=').map(|v| v.trim().to_string()))
@@ -49,6 +67,19 @@ fn ini_value(ini: &str, key: &str) -> Option<String> {
 }
 
 impl Config {
+    /// The frequencies for a band in the current mode: the usual one first.
+    pub fn choices(&self, band: &str) -> Vec<f64> {
+        let usual = self.proto.dials().iter().filter(|d| d.0 == band).map(|d| d.1);
+        let added = self.freqs.iter().filter(|(p, mhz)| *p == self.proto && band_for(*mhz) == Some(band)).map(|f| f.1);
+        let mut out: Vec<f64> = Vec::new();
+        for mhz in usual.chain(added) {
+            if !out.iter().any(|seen| (seen - mhz).abs() < 0.0005) {
+                out.push(mhz);
+            }
+        }
+        out
+    }
+
     pub fn load(storage: Option<&dyn eframe::Storage>) -> Self {
         let local = PathBuf::from(std::env::var_os("LOCALAPPDATA").unwrap_or_else(|| ".".into()));
         let wsjtx = local.join("WSJT-X");
@@ -82,6 +113,8 @@ impl Config {
             cq_to: storage.and_then(|s| s.get_string("cq_to")).unwrap_or_default(),
             auto_tx: get("auto_tx", "-", "false") == "true",
             swr_guard: get("swr_guard", "-", "true") == "true",
+            psk_query: get("psk_query", "-", "false") == "true",
+            freqs: storage.and_then(|s| s.get_string("freqs")).map(|v| parse_freqs(&v)).unwrap_or_default(),
             swr_limit: number("swr_limit", 2.5),
             styles: Styles::load(|key| storage.and_then(|s| s.get_string(key))),
             udp_on: get("udp_on", "-", "true") == "true",
@@ -111,11 +144,29 @@ impl Config {
         storage.set_string("cq_to", self.cq_to.clone());
         storage.set_string("auto_tx", self.auto_tx.to_string());
         storage.set_string("swr_guard", self.swr_guard.to_string());
+        storage.set_string("psk_query", self.psk_query.to_string());
+        let freqs: Vec<String> = self.freqs.iter().map(|(p, mhz)| format!("{}:{mhz:.6}", p.label())).collect();
+        storage.set_string("freqs", freqs.join(" "));
         storage.set_string("swr_limit", self.swr_limit.to_string());
         self.styles.save(|key, value| storage.set_string(key, value));
         storage.set_string("udp_on", self.udp_on.to_string());
         storage.set_string("udp_server", self.udp_server.clone());
         storage.set_string("udp_accept", self.udp_accept.to_string());
         storage.set_string("psk_on", self.psk_on.to_string());
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn added_frequencies_join_the_usual_one() {
+        let mut config = Config::load(None);
+        config.proto = Proto::Ft8;
+        config.freqs = parse_freqs("FT8:14.090000 FT8:14.074000 FT4:14.082000 FT8:1.0 junk FT8:1.908");
+        assert_eq!(config.freqs.len(), 4);
+        assert_eq!(config.choices("20m"), [14.074, 14.09]);
+        assert_eq!(config.choices("160m"), [1.84, 1.908]);
     }
 }
