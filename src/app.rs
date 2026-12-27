@@ -149,7 +149,7 @@ impl App {
             ui.label("Audio Level");
             ui.add(egui::Slider::new(&mut draft.level, 0.05..=1.0).show_value(true));
             ui.label("Watchdog Minutes");
-            ui.add(egui::DragValue::new(&mut draft.watchdog_min).clamp_range(1..=15));
+            ui.add(egui::DragValue::new(&mut draft.watchdog_min).clamp_range(1..=240));
         });
         ui.horizontal(|ui| {
             ui.label("CQ To");
@@ -542,6 +542,17 @@ impl App {
             let at = x(hz as f32);
             painter.text(egui::pos2(at, area.top()), Align2::CENTER_TOP, hz.to_string(), FontId::monospace(10.0), Color32::GRAY);
         }
+        // Where each period starts. Its label sits above the line, in that period.
+        for (down, label) in self.station.waterfall.lock().unwrap().periods() {
+            let y = picture.top() + down * picture.height();
+            painter.hline(picture.x_range(), y, Stroke::new(1.0_f32, Color32::from_gray(220)));
+            let text = painter.layout_no_wrap(label.to_string(), FontId::monospace(11.0), Color32::WHITE);
+            // The newest period has no room above its line yet.
+            let top = (y - text.size().y - 1.0).max(picture.top());
+            let at = egui::pos2(picture.right() - text.size().x - 4.0, top);
+            painter.rect_filled(Rect::from_min_size(at, text.size()).expand(1.0), 2.0, Color32::from_black_alpha(200));
+            painter.galley(at, text, Color32::WHITE);
+        }
         // Where the frequency changed.
         for (down, label) in self.station.waterfall.lock().unwrap().marks() {
             let y = picture.top() + down * picture.height();
@@ -646,11 +657,13 @@ impl App {
             let mut station = None;
             for line in rows {
                 let other = seq::parse(&line.text).and_then(|p| if line.ours { p.to } else { Some(p.from) });
-                if other.is_some() {
-                    if station.is_some() && station != other {
-                        ui.separator();
-                    }
+                // A heading wherever the exchange turns to another station.
+                if other.is_some() && station != other {
                     station = other;
+                    ui.separator();
+                    let call = station.as_deref().unwrap_or("");
+                    let heading = format!("{} UTC  {call}", hhmmss(line.start_ms / 1000));
+                    ui.label(RichText::new(heading).monospace().strong().background_color(Color32::from_gray(205)).color(Color32::BLACK));
                 }
                 let db = if line.ours { " TX".to_string() } else { format!("{:>3.0}", line.snr) };
                 let text = RichText::new(format!("{}  {db}  {}", hhmmss(line.start_ms / 1000), line.text)).monospace();

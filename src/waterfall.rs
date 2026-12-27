@@ -82,6 +82,8 @@ pub struct Waterfall {
     floor: Option<f32>,
     /// Labelled lines, each with the number of rows written since it was made.
     marks: Vec<(usize, String)>,
+    /// The same, for the start of each transmit period.
+    periods: Vec<(usize, String)>,
     pub dirty: bool,
 }
 
@@ -98,6 +100,7 @@ impl Waterfall {
             look: Look::default(),
             floor: None,
             marks: Vec::new(),
+            periods: Vec::new(),
             dirty: true,
         }
     }
@@ -114,8 +117,10 @@ impl Waterfall {
             self.floor = Some(floor);
             // Scroll down one row and write the new one at the top.
             self.levels.copy_within(0..BINS * (ROWS - 1), BINS);
-            self.marks.iter_mut().for_each(|m| m.0 += 1);
-            self.marks.retain(|m| m.0 < ROWS);
+            for list in [&mut self.marks, &mut self.periods] {
+                list.iter_mut().for_each(|m| m.0 += 1);
+                list.retain(|m| m.0 < ROWS);
+            }
             for (level, db) in self.levels.iter_mut().zip(db) {
                 *level = db - floor;
             }
@@ -134,6 +139,17 @@ impl Waterfall {
     /// Each mark's distance down the picture, 0 to 1, and its label.
     pub fn marks(&self) -> impl Iterator<Item = (f32, &str)> {
         self.marks.iter().map(|(row, label)| (*row as f32 / ROWS as f32, label.as_str()))
+    }
+
+    /// A period starts here.
+    pub fn period(&mut self, label: String) {
+        self.periods.retain(|m| m.0 > 0);
+        self.periods.push((0, label));
+    }
+
+    /// As [`Self::marks`], for period starts.
+    pub fn periods(&self) -> impl Iterator<Item = (f32, &str)> {
+        self.periods.iter().map(|(row, label)| (*row as f32 / ROWS as f32, label.as_str()))
     }
 
     pub fn image(&self) -> ColorImage {
@@ -164,6 +180,17 @@ mod tests {
         look.save(|k, v| drop(saved.insert(k.to_string(), v)));
         assert_eq!(Look::load(|k| saved.get(k).cloned()), look);
         assert_eq!(Look::load(|_| Some("nonsense".into())), Look::default());
+    }
+
+    #[test]
+    fn period_lines_scroll_with_the_picture() {
+        let mut w = Waterfall::new();
+        w.period("01:00:00 40m".into());
+        w.feed(&vec![0; FFT_N + HOP * 9]);
+        w.period("01:00:15 40m".into());
+        assert_eq!(w.periods().map(|p| p.0).collect::<Vec<_>>(), [10.0 / ROWS as f32, 0.0]);
+        w.feed(&vec![0; HOP * ROWS]);
+        assert_eq!(w.periods().count(), 0);
     }
 
     #[test]

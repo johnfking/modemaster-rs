@@ -294,6 +294,8 @@ struct Station {
     /// The contact last ended, and its parity, so that it can be resumed.
     last: Option<(Qso, u64)>,
     heard: Heard,
+    /// The period last lined off on the waterfall.
+    period: u64,
     states: Option<States>,
     /// Grids seen, for messages that carry none.
     grids: HashMap<String, String>,
@@ -364,6 +366,7 @@ impl Station {
             keyed_since: None,
             last: None,
             heard: Heard::default(),
+            period: 0,
             states,
             grids: HashMap::new(),
             alerted: HashMap::new(),
@@ -1079,7 +1082,19 @@ impl Station {
         let mut changed = false;
         while let Ok(chunk) = self.chunks.try_recv() {
             self.last_audio = Instant::now();
-            self.waterfall.lock().unwrap().feed(&chunk.samples);
+            let length = self.config.proto.period_ms();
+            let period = unix_ms() / length;
+            let line = (period != self.period).then(|| {
+                self.period = period;
+                format!("{} {}", hhmmss(period * length / 1000), self.mhz().and_then(band_for).unwrap_or(""))
+            });
+            {
+                let mut waterfall = self.waterfall.lock().unwrap();
+                if let Some(label) = line {
+                    waterfall.period(label);
+                }
+                waterfall.feed(&chunk.samples);
+            }
             if let Some(slot) = self.buffer.push(&chunk.samples, chunk.at) {
                 let _ = self.slots.send((self.config.proto, slot, self.config.my_call.clone()));
             }
