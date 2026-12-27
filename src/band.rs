@@ -50,8 +50,8 @@ impl Proto {
     /// before the next period begins; still after a slightly late signal ends.
     pub fn decode_at_ms(self) -> u64 {
         match self {
-            Proto::Ft8 => 14_200,
-            Proto::Ft4 => 6_600,
+            Proto::Ft8 => 13_500,
+            Proto::Ft4 => 6_100,
         }
     }
 

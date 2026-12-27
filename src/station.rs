@@ -15,7 +15,7 @@ use mfsk_core::prelude::*;
 use crate::auto::WANT_POTA;
 use crate::pota::{self, Activators};
 use crate::audio::{self, Chunk};
-use crate::auto::{is_calling, Auto, Tags, Waiting};
+use crate::auto::{cq_for_us, is_calling, Auto, Tags, Waiting};
 use crate::band::Proto;
 use crate::config::Config;
 use crate::cty::Cty;
@@ -285,6 +285,19 @@ fn decoder_thread(slots: Receiver<(Proto, Slot, String)>, results: Sender<Input>
     });
 }
 
+/// How long into our period we will still wait to hear what was said in theirs,
+/// leaving a margin inside the late-start limit.
+const DECODE_MARGIN_MS: u64 = 300;
+
+/// Whether to hold our transmission because the period before it is still being
+/// decoded. Not if decodes have stopped coming, and never past the margin.
+fn await_decode(decoded_ms: u64, now_ms: u64, proto: Proto) -> bool {
+    let length = proto.period_ms();
+    let previous = (now_ms / length).saturating_sub(1) * length;
+    let coming = decoded_ms < previous && decoded_ms + 3 * length >= previous;
+    coming && now_ms % length < proto.late_limit_ms() - DECODE_MARGIN_MS
+}
+
 struct Station {
     config: Config,
     view: Arc<Mutex<View>>,
@@ -349,6 +362,8 @@ struct Station {
     parity: u64,
     /// The last period we sent in.
     sent_period: u64,
+    /// Start of the latest period decoded, Unix milliseconds.
+    decoded_ms: u64,
     /// When the present contact last moved on: the watchdog runs from here.
     progressed: Instant,
     /// The decode the present contact last moved from, to pick it up again.
@@ -420,6 +435,7 @@ impl Station {
             qso: None,
             parity: 0,
             sent_period: 0,
+            decoded_ms: 0,
             progressed: Instant::now(),
             contact: None,
         };
@@ -1106,7 +1122,9 @@ impl Station {
         if proto != self.config.proto {
             return;
         }
+        self.decoded_ms = start_ms;
         let band = self.mhz().and_then(band_for);
+        let home = self.logbook.as_ref().and_then(|l| l.tags(&self.config.my_call, None, None).continent);
         let parsed: Vec<(Parsed, i32)> = lines
             .iter_mut()
             .filter_map(|line| {
@@ -1119,6 +1137,9 @@ impl Station {
                     line.tags = log.tags(&p.from, grid, band);
                 }
                 self.watch_for(line, &p, band);
+                if p.to.is_none() && line.text.starts_with("CQ ") {
+                    line.tags.not_for_us = !cq_for_us(&line.text, &p.from, line.tags.continent.as_deref(), home.as_deref());
+                }
                 if let Some(band) = band {
                     let now = start_ms / 1000;
                     // Anyone addressing us has heard us.
@@ -1329,6 +1350,10 @@ impl Station {
         let period = now / proto.period_ms();
         let into = now % proto.period_ms();
         if period % 2 != self.parity || period == self.sent_period || into > proto.late_limit_ms() {
+            return;
+        }
+        // What they just said decides what we send.
+        if await_decode(self.decoded_ms, now, proto) {
             return;
         }
         let Some(qso) = self.qso.as_mut() else { return };
@@ -1695,6 +1720,32 @@ mod tests {
         assert_eq!((view.alerts[0].call.as_str(), view.alerts[0].reason.as_str()), ("W9XYZ", "Grid EM48"));
         // The later message has no grid, but it is the same station.
         assert!(view.lines.back().unwrap().tags.watched);
+    }
+
+    #[test]
+    fn waits_for_their_period_to_be_decoded_before_sending() {
+        let at = |period: u64, into: u64| period * 15_000 + into;
+        // Period 10 is ours; 9 was theirs and 7 is the last one decoded.
+        assert!(await_decode(at(7, 0), at(10, 100), Proto::Ft8), "still decoding");
+        assert!(!await_decode(at(9, 0), at(10, 100), Proto::Ft8), "it is in");
+        assert!(!await_decode(at(7, 0), at(10, 1_800), Proto::Ft8), "too late to wait");
+        assert!(!await_decode(at(2, 0), at(10, 100), Proto::Ft8), "nothing is being decoded");
+        assert!(!await_decode(0, at(10, 100), Proto::Ft8));
+    }
+
+    #[test]
+    fn the_watchdog_starts_again_when_the_exchange_moves_on() {
+        let (mut station, _played, _commands) = station("moveon");
+        station.tick();
+        station.command(Command::Answer(heard(1, "CQ W9XYZ EM48")));
+        station.progressed = Instant::now() - Duration::from_secs(50);
+        hear(&mut station, &["K1ABC W9XYZ -05"]);
+        assert!(station.progressed.elapsed() < Duration::from_secs(5), "a report moves it on");
+        station.progressed = Instant::now() - Duration::from_secs(50);
+        hear(&mut station, &["K1ABC W9XYZ -05"]);
+        assert!(station.progressed.elapsed() >= Duration::from_secs(50), "a repeat does not");
+        hear(&mut station, &["K1ABC W9XYZ RR73"]);
+        assert!(station.progressed.elapsed() < Duration::from_secs(5), "their RR73 moves it on");
     }
 
     #[test]

@@ -27,6 +27,8 @@ pub struct Tags {
     pub watched: bool,
     /// Activating a park, by its own CQ or a pota.app spot.
     pub pota: bool,
+    /// A CQ aimed somewhere we are not, such as "CQ DX" from our continent.
+    pub not_for_us: bool,
     /// Never worked on any band.
     pub new_call: bool,
     pub new_entity: bool,
@@ -117,15 +119,8 @@ impl Filter {
             // Unknown places pass only when nothing is excluded.
             None => self.continents == 0x7f,
         };
-        // "CQ DX" wants another continent; "CQ EU" and the like want that one.
-        let directed = text.split_whitespace().nth(1).filter(|w| *w != cq.from);
-        let for_us = match (directed, home) {
-            (Some("DX"), Some(home)) => tags.continent.as_deref() != Some(home),
-            (Some(area), Some(home)) if CONTINENTS.contains(&area) => area == home,
-            _ => true,
-        };
         cq.to.is_none()
-            && for_us
+            && cq_for_us(text, &cq.from, tags.continent.as_deref(), home)
             && wanted_continent
             && !tags.worked
             && !self.ignores(&cq.from)
@@ -133,6 +128,16 @@ impl Filter {
             && (!self.only_new_call || tags.new_call)
             && (!self.only_new_entity || tags.new_entity)
             && (!self.only_new_grid || tags.new_grid)
+    }
+}
+
+/// "CQ DX" wants another continent; "CQ EU" and the like want that one.
+/// `theirs` is the caller's continent and `home` ours.
+pub fn cq_for_us(text: &str, from: &str, theirs: Option<&str>, home: Option<&str>) -> bool {
+    match (text.split_whitespace().nth(1).filter(|w| *w != from), home) {
+        (Some("DX"), Some(home)) => theirs != Some(home),
+        (Some(area), Some(home)) if CONTINENTS.contains(&area) => area == home,
+        _ => true,
     }
 }
 
@@ -145,6 +150,8 @@ pub const WANT_POTA: u8 = 1 << 6;
 #[derive(Clone, Copy, Default, PartialEq, Debug)]
 pub struct Show {
     pub cq_only: bool,
+    /// Leave out CQs aimed somewhere we are not.
+    pub for_us: bool,
     /// Bits in the order of [`WANTS`]: a station needs any one of those ticked.
     pub wants: u8,
     /// Bits in the order of [`CONTINENTS`]: a station must be on one of them.
@@ -154,18 +161,20 @@ pub struct Show {
 impl Show {
     pub fn load(get: impl Fn(&str) -> Option<String>) -> Self {
         let bits = |key| get(key).and_then(|v| v.parse().ok()).unwrap_or(0);
-        Self { cq_only: get("cq_only").as_deref() == Some("true"), wants: bits("show_wants"), continents: bits("show_continents") }
+        let on = |key| get(key).as_deref() == Some("true");
+        Self { cq_only: on("cq_only"), for_us: on("show_for_us"), wants: bits("show_wants"), continents: bits("show_continents") }
     }
 
     pub fn save(&self, mut set: impl FnMut(&str, String)) {
         set("cq_only", self.cq_only.to_string());
+        set("show_for_us", self.for_us.to_string());
         set("show_wants", self.wants.to_string());
         set("show_continents", self.continents.to_string());
     }
 
     /// How many boxes are ticked.
     pub fn ticked(&self) -> u32 {
-        u32::from(self.cq_only) + self.wants.count_ones() + self.continents.count_ones()
+        u32::from(self.cq_only) + u32::from(self.for_us) + self.wants.count_ones() + self.continents.count_ones()
     }
 
     /// Whether a message from a station like this passes.
@@ -174,7 +183,7 @@ impl Show {
         let wanted = self.wants == 0 || has.iter().enumerate().any(|(i, on)| *on && self.wants & (1 << i) != 0);
         let here = self.continents == 0
             || tags.continent.as_deref().and_then(|c| CONTINENTS.iter().position(|x| *x == c)).is_some_and(|i| self.continents & (1 << i) != 0);
-        (is_cq || !self.cq_only) && wanted && here
+        (is_cq || !self.cq_only) && !(self.for_us && tags.not_for_us) && wanted && here
     }
 }
 

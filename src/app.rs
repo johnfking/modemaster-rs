@@ -838,6 +838,7 @@ impl App {
             };
             ui.horizontal_wrapped(|ui| {
                 ui.checkbox(&mut show.cq_only, "CQ Only");
+                ui.checkbox(&mut show.for_us, "Hide CQs Not For Me").on_hover_text("Such as CQ DX from your own continent.");
                 ui.separator();
                 for (i, name) in WANTS.iter().enumerate() {
                     bit(ui, &mut show.wants, i, name);
@@ -935,7 +936,10 @@ impl App {
                         Row::Line(line) => line,
                     };
                     let kinds = kinds_of(line, me, partner);
-                    let (fill, tags) = styles.apply(&kinds);
+                    let (fill, mut tags) = styles.apply(&kinds);
+                    if line.tags.not_for_us {
+                        tags = format!("[Not For You] {tags}");
+                    }
                     let fill = fill.map(|[r, g, b]| Color32::from_rgb(r, g, b));
                     let current = kinds.contains(&Kind::CurrentQso);
                     let ink = match () {
