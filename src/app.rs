@@ -456,7 +456,7 @@ impl App {
 
     /// Callers in the order they will be worked. Drag to rearrange; a double
     /// click moves one to the front, or starts on it when nothing is going on.
-    fn pileup_window(&mut self, ctx: &egui::Context) {
+    fn waiting_window(&mut self, ctx: &egui::Context) {
         let (queue, partner, running) = {
             let view = self.station.view.lock().unwrap();
             (view.queue.clone(), view.partner.clone(), view.running)
@@ -465,7 +465,7 @@ impl App {
             return;
         }
         let mut commands = Vec::new();
-        egui::Window::new("Pileup Waiting Room").default_pos([720.0, 170.0]).resizable(false).show(ctx, |ui| {
+        egui::Window::new("Waiting Room").default_pos([720.0, 170.0]).resizable(false).show(ctx, |ui| {
             let busy = partner.is_some() || running;
             ui.weak(if busy { "Worked In This Order. Drag To Rearrange, Double-Click For Next." } else { "Double-Click To Work. Drag To Rearrange." });
             if let Some(call) = &partner {
@@ -1238,7 +1238,7 @@ impl eframe::App for App {
             self.show_filters = true;
         }
         self.popups(ctx);
-        self.pileup_window(ctx);
+        self.waiting_window(ctx);
         self.filters_window(ctx);
         self.log_window(ctx);
         self.colors_window(ctx);
