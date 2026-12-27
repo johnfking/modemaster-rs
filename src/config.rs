@@ -34,6 +34,8 @@ pub struct Config {
     pub auto_tx: bool,
     /// Stop transmitting above this SWR.
     pub swr_guard: bool,
+    /// Hold back while the station being called works someone else.
+    pub wait_busy: bool,
     /// Ask PSK Reporter who has heard us.
     pub psk_query: bool,
     /// What the activity list is narrowed to.
@@ -126,6 +128,7 @@ impl Config {
             cq_to: storage.and_then(|s| s.get_string("cq_to")).unwrap_or_default(),
             auto_tx: get("auto_tx", "-", "false") == "true",
             swr_guard: get("swr_guard", "-", "true") == "true",
+            wait_busy: get("wait_busy", "-", "true") == "true",
             psk_query: get("psk_query", "-", "false") == "true",
             show: Show::load(|key| storage.and_then(|s| s.get_string(key))),
             freqs: storage.and_then(|s| s.get_string("freqs")).map(|v| parse_freqs(&v)).unwrap_or_default(),
@@ -163,6 +166,7 @@ impl Config {
         storage.set_string("cq_to", self.cq_to.clone());
         storage.set_string("auto_tx", self.auto_tx.to_string());
         storage.set_string("swr_guard", self.swr_guard.to_string());
+        storage.set_string("wait_busy", self.wait_busy.to_string());
         storage.set_string("psk_query", self.psk_query.to_string());
         self.show.save(|key, value| storage.set_string(key, value));
         let freqs: Vec<String> = self.freqs.iter().map(|(p, mhz)| format!("{}:{mhz:.6}", p.label())).collect();

@@ -104,6 +104,8 @@ pub struct View {
     pub has_cty: bool,
     /// The transmit tone in use.
     pub tx_hz: f32,
+    /// Not transmitting while the station being worked deals with another.
+    pub holding: bool,
     /// The radio's filter is narrowed to the station being worked.
     pub focused: bool,
     /// Who is being worked.
@@ -319,6 +321,19 @@ fn await_decode(decoded_ms: u64, now_ms: u64, proto: Proto) -> bool {
     coming && now_ms % length < proto.late_limit_ms() - DECODE_MARGIN_MS
 }
 
+/// The longest we wait for a busy station.
+const HOLD_LIMIT: Duration = Duration::from_secs(5 * 60);
+
+/// Whether these messages show `call` working someone other than us. A CQ, a
+/// sign-off or a word to us says it is free; `None` if it was not heard.
+fn partner_busy<'a, I>(messages: I, call: &str, me: &str) -> Option<bool>
+where
+    I: IntoIterator<Item = &'a Parsed>,
+{
+    let p = messages.into_iter().find(|p| p.from == call)?;
+    Some(p.to.as_deref().is_some_and(|to| to != me) && is_calling(p))
+}
+
 /// The width of the radio's filter when focused; an FT8 signal is 50 Hz.
 const FOCUS_HZ: i32 = 300;
 /// How far the station can move before the filter follows.
@@ -330,6 +345,12 @@ struct Station {
     waterfall: Arc<Mutex<Waterfall>>,
     slots: Sender<Job>,
     rx_hz: Option<f32>,
+    /// Since when we have been waiting for the partner to be free.
+    hold: Option<Instant>,
+    /// Periods in a row the partner was not heard while we waited.
+    unheard: u8,
+    /// The operator said to send anyway.
+    pushy: bool,
     /// The station the operator asked to focus on.
     focus: Option<String>,
     /// While the filter is narrowed: what it was, and the frequency it is on.
@@ -428,6 +449,9 @@ impl Station {
             waterfall,
             slots,
             rx_hz: None,
+            hold: None,
+            unheard: 0,
+            pushy: false,
             focus: None,
             narrowed: None,
             deaf_until_ms: 0,
@@ -671,19 +695,27 @@ impl Station {
                     self.view.lock().unwrap().status = "FT8/FT4 cannot carry two compound calls in one contact".into();
                     return;
                 }
+                if let Some(p) = seq::parse(&line.text) {
+                    self.auto.allow(&p.from);
+                }
                 self.answer(&line);
             }
             Command::Queue(line) => {
                 if let Some(p) = seq::parse(&line.text).filter(|p| p.from != self.config.my_call) {
+                    self.auto.allow(&p.from);
                     self.auto.wait(&p.from, line, true, unix_ms());
                 }
             }
-            Command::Unqueue(call) => self.auto.give_up(&call, unix_ms()),
+            Command::Unqueue(call) => self.auto.ban(&call),
             Command::Reorder(call, target) => self.auto.move_to(&call, &target),
             Command::Later(call) => self.auto.later(&call),
             Command::Skip => self.skip(),
             Command::Drop => {
+                let working = self.working();
                 self.give_up_current();
+                if let Some(call) = working {
+                    self.auto.ban(&call);
+                }
             }
             Command::Auto { cq, call } => {
                 if (cq && !self.auto.cq) || (call && !self.auto.call) {
@@ -720,6 +752,7 @@ impl Station {
         if let Some(q) = self.qso.take().filter(|q| q.step != Step::Cq) {
             self.last = Some((q, self.parity));
         }
+        (self.hold, self.pushy) = (None, false);
     }
 
     /// A function key: send this message now, whatever the sequence says.
@@ -747,6 +780,8 @@ impl Station {
                 (None, None) => return,
             }
         }
+        self.auto.allow(&call);
+        (self.hold, self.pushy) = (None, true);
         if let Some(qso) = &mut self.qso {
             // A report needs a number: how we last heard them.
             if let Some((line, _)) = &picked {
@@ -989,10 +1024,15 @@ impl Station {
         self.auto.remove(&heard.from);
         self.pick_tx_spot();
         self.end_qso();
+        let qso_call = qso.partner.call.clone();
         self.qso = Some(qso);
         self.running = true;
         self.progressed = Instant::now();
         self.auto.wake();
+        self.unheard = 0;
+        // Picked while they were talking to someone else.
+        let busy = partner_busy(&[heard], &qso_call, &self.config.my_call) == Some(true);
+        self.hold = (busy && self.config.wait_busy).then(Instant::now);
         self.rx_hz = Some(line.freq);
         self.contact = Some(line.clone());
     }
@@ -1019,6 +1059,7 @@ impl Station {
                 .filter(|(l, p, snr)| {
                     p.from != self.config.my_call
                         && !self.auto.skipped(&p.from, now)
+                        && !self.auto.passed_over(&p.from)
                         && self.config.filter.wants_cq(&l.text, p, *snr, &l.tags, home.as_deref())
                 })
                 .max_by_key(|(l, _, snr)| {
@@ -1280,6 +1321,13 @@ impl Station {
             }
         }
 
+        // A CQ from one waiting shows it is still there.
+        for line in &heard {
+            if let Some(p) = seq::parse(&line.text).filter(|p| p.to.is_none()) {
+                self.auto.heard(&p.from, line.clone(), now);
+            }
+        }
+
         // Those who stopped calling leave the waiting room.
         self.auto.expire(now);
 
@@ -1309,6 +1357,25 @@ impl Station {
                     self.progressed = Instant::now();
                 }
                 let call = qso.partner.call.clone();
+                match partner_busy(parsed.iter().map(|(p, _)| p), &call, &qso.my_call) {
+                    Some(true) if self.config.wait_busy && !self.pushy => {
+                        self.unheard = 0;
+                        self.hold.get_or_insert_with(Instant::now);
+                    }
+                    Some(_) => self.hold = None,
+                    // Perhaps they have gone, or we just cannot hear them.
+                    None if self.hold.is_some() => {
+                        self.unheard += 1;
+                        if self.unheard >= 2 {
+                            self.hold = None;
+                        }
+                    }
+                    None => {}
+                }
+                // Their being busy is not their ignoring us, up to a point.
+                if self.hold.is_some_and(|since| since.elapsed() < HOLD_LIMIT) {
+                    self.progressed = Instant::now();
+                }
                 // A repeat of what they said before is not moving on.
                 let stalled = self.progressed.elapsed() >= Duration::from_secs(u64::from(self.config.watchdog_s));
                 if let Some(partner) = &outcome.log {
@@ -1439,6 +1506,7 @@ impl Station {
         }
         view.partner = partner;
         view.focused = self.focus.is_some();
+        view.holding = self.hold.is_some() && self.qso.is_some();
         view.log_version = self.logged;
         let unlogged = |q: &Qso| q.step != Step::Cq && !q.clone().log_now().is_none();
         view.can_log = match self.qso.as_ref().filter(|q| q.step != Step::Cq) {
@@ -1455,6 +1523,9 @@ impl Station {
         let period = now / proto.period_ms();
         let into = now % proto.period_ms();
         if period % 2 != self.parity || period == self.sent_period || into > proto.late_limit_ms() {
+            return;
+        }
+        if self.hold.is_some() {
             return;
         }
         // What they just said decides what we send.
@@ -1545,6 +1616,7 @@ mod tests {
             cq_to: String::new(),
             auto_tx: false,
             swr_guard: true,
+            wait_busy: true,
             swr_limit: 2.5,
             styles: Default::default(),
             psk_query: false,
@@ -1617,6 +1689,9 @@ mod tests {
         assert_eq!(partner(&station).as_deref(), Some("N0AAA"), "the queued caller is next");
         hear(&mut station, &["W5ZZZ N0AAA -03"]);
         assert_eq!(partner(&station).as_deref(), Some("N0AAA"), "stay with them while they are elsewhere");
+        // Without waiting for them, being elsewhere counts against the watchdog.
+        station.config.wait_busy = false;
+        station.hold = None;
         station.progressed = Instant::now() - Duration::from_secs(61);
         hear(&mut station, &["W5ZZZ N0AAA -03"]);
         assert_eq!(station.qso.as_ref().unwrap().step, Step::Cq, "back to CQ when the watchdog runs out");
@@ -1825,6 +1900,29 @@ mod tests {
         assert_eq!((view.alerts[0].call.as_str(), view.alerts[0].reason.as_str()), ("W9XYZ", "Grid EM48"));
         // The later message has no grid, but it is the same station.
         assert!(view.lines.back().unwrap().tags.watched);
+    }
+
+    #[test]
+    fn waits_while_the_station_called_works_another() {
+        let (mut station, played, _commands) = station("hold");
+        station.command(Command::Answer(heard(1, "CQ W9XYZ EM48")));
+        hear(&mut station, &["N0AAA W9XYZ -05"]);
+        assert!(station.hold.is_some(), "they answered someone else");
+        for _ in 0..50 {
+            station.tick();
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert!(played.try_recv().is_err(), "nothing is sent meanwhile");
+        hear(&mut station, &["N0AAA W9XYZ RR73"]);
+        assert!(station.hold.is_none(), "they are signing off");
+        hear(&mut station, &["N0AAA W9XYZ -05"]);
+        hear(&mut station, &[]);
+        assert!(station.hold.is_some());
+        hear(&mut station, &[]);
+        assert!(station.hold.is_none(), "not heard twice, so try again");
+        station.command(Command::Send(Step::Tx1, None));
+        hear(&mut station, &["N0AAA W9XYZ -05"]);
+        assert!(station.hold.is_none(), "the operator said to send");
     }
 
     #[test]

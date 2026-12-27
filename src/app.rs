@@ -197,6 +197,10 @@ impl App {
         match (&view.next_tx, view.on_air) {
             (Some(m), on_air) => {
                 let (fill, label) = if on_air { (Color32::from_rgb(160, 40, 30), "Transmitting:") } else { (Color32::from_rgb(30, 110, 50), "Receiving.  Awaiting Message.  TX Enabled:") };
+                let label = match &view.partner {
+                    Some(call) if view.holding && !on_air => format!("Waiting For {call} To Finish.  Then:"),
+                    _ => label.to_string(),
+                };
                 egui::Frame::none().fill(fill).inner_margin(4.0).show(ui, |ui| {
                     ui.set_width(ui.available_width());
                     ui.label(RichText::new(format!("{label}  {m}")).strong().color(Color32::WHITE));
@@ -328,6 +332,9 @@ impl App {
             if !has_states {
                 ui.colored_label(Color32::LIGHT_RED, "USState.db Not Found: No State Matching");
             }
+            ui.separator();
+            ui.checkbox(&mut draft.wait_busy, "Wait While A Station I Call Works Someone Else")
+                .on_hover_text("Nothing is sent until they are free. A function key sends anyway.");
             ui.separator();
             let f = &mut draft.filter;
             ui.label(RichText::new("Auto Call Answers A CQ Only If").strong());

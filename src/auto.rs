@@ -1,13 +1,15 @@
 //! The automation choices, kept free of audio and radio: which stations pass the
 //! filters, who to work next, and who is waiting.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use crate::seq::{Parsed, Payload};
 
 pub const CONTINENTS: [&str; 7] = ["NA", "SA", "EU", "AF", "AS", "OC", "AN"];
 /// How long a caller stays in the queue without being heard again.
 const QUEUE_MS: u64 = 5 * 60_000;
+/// How recently a waiting station must have been heard to be called unasked.
+const FRESH_MS: u64 = 2 * 60_000;
 /// How long a station that did not answer is left alone.
 const SKIP_MS: u64 = 30 * 60_000;
 /// How long after a contact a repeated report is treated as part of it.
@@ -209,12 +211,14 @@ pub struct Auto<L> {
     pub call: bool,
     pub queue: Vec<Waiting<L>>,
     skip: HashMap<String, u64>,
+    /// Taken out by the operator, and left alone until picked again.
+    removed: HashSet<String>,
     recent: HashMap<String, u64>,
 }
 
 impl<L: Clone> Default for Auto<L> {
     fn default() -> Self {
-        Self { cq: false, call: false, queue: Vec::new(), skip: HashMap::new(), recent: HashMap::new() }
+        Self { cq: false, call: false, queue: Vec::new(), skip: HashMap::new(), removed: HashSet::new(), recent: HashMap::new() }
     }
 }
 
@@ -282,7 +286,8 @@ impl<L: Clone> Auto<L> {
     pub fn next(&mut self, now: u64, running: bool) -> Option<Waiting<L>> {
         self.expire(now);
         let all = running || self.on();
-        let at = self.queue.iter().position(|w| w.manual || (all && !w.resting && !self.skipped(&w.call, now)))?;
+        let fresh = |w: &Waiting<L>| now.saturating_sub(w.heard) < FRESH_MS;
+        let at = self.queue.iter().position(|w| w.manual || (all && !w.resting && fresh(w) && !self.skipped(&w.call, now)))?;
         Some(self.queue.remove(at))
     }
 
@@ -296,7 +301,31 @@ impl<L: Clone> Auto<L> {
     }
 
     pub fn skipped(&self, call: &str, now: u64) -> bool {
-        self.skip.get(call).is_some_and(|until| now < *until)
+        self.removed.contains(call) || self.skip.get(call).is_some_and(|until| now < *until)
+    }
+
+    /// The operator wants this one left alone.
+    pub fn ban(&mut self, call: &str) {
+        self.removed.insert(call.into());
+        self.remove(call);
+    }
+
+    /// The operator has picked this one, whatever was said before.
+    pub fn allow(&mut self, call: &str) {
+        self.removed.remove(call);
+        self.skip.remove(call);
+    }
+
+    /// Skipped and still in the room, so only worked from there.
+    pub fn passed_over(&self, call: &str) -> bool {
+        self.queue.iter().any(|w| w.call == call && w.skipped)
+    }
+
+    /// A waiting station was heard calling.
+    pub fn heard(&mut self, call: &str, line: L, now: u64) {
+        if let Some(w) = self.queue.iter_mut().find(|w| w.call == call) {
+            (w.line, w.heard) = (line, now);
+        }
     }
 
     pub fn logged(&mut self, call: &str, now: u64) {
@@ -378,6 +407,15 @@ mod tests {
         assert_eq!(a.next(1, true).unwrap().call, "B");
         assert!(a.next(1, true).is_none(), "not straight back to the one skipped");
         a.wake();
-        assert_eq!(a.next(QUEUE_MS * 2, true).unwrap().call, "A", "and it does not expire");
+        a.expire(QUEUE_MS * 2);
+        assert_eq!(order(&a), ["A"], "it stays in the room");
+        assert!(a.next(QUEUE_MS * 2, true).is_none(), "but is not called out of the blue");
+        a.heard("A", 0, QUEUE_MS * 2);
+        assert_eq!(a.next(QUEUE_MS * 2 + 1, true).unwrap().call, "A");
+
+        a.ban("A");
+        assert!(a.skipped("A", u64::MAX), "removed for good");
+        a.allow("A");
+        assert!(!a.skipped("A", 0));
     }
 }
