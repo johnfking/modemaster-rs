@@ -1936,6 +1936,8 @@ mod tests {
         station.command(Command::Focus(true));
         assert!(filters(&mut station).is_empty(), "there is nobody to focus on");
         station.command(Command::Answer(heard(1, "CQ W9XYZ EM48")));
+        // Nothing goes on the air, whatever the clock says: the filter waits while it does.
+        station.hold = Some(Instant::now());
         assert!(filters(&mut station).is_empty(), "off until asked for");
         station.command(Command::Focus(true));
         assert_eq!(filters(&mut station), ["filt 0 750 1050"]);
