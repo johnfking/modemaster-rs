@@ -52,6 +52,9 @@ impl Card {
     /// The output whose name contains `wanted`. There is deliberately no fallback:
     /// transmit audio must not end up on the speakers.
     pub fn open(wanted: &str) -> Result<Self, String> {
+        if cfg!(test) {
+            return Err(format!("no output device containing {wanted:?}"));
+        }
         let text = |e: &dyn std::fmt::Display| e.to_string();
         let device = cpal::default_host()
             .output_devices()

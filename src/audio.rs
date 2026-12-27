@@ -25,6 +25,10 @@ pub fn open(
     mut sink: impl FnMut(Chunk) + Send + 'static,
     on_error: impl FnMut(String) + Send + 'static,
 ) -> Result<cpal::Stream> {
+    // Tests never touch the sound system: build machines may not have one.
+    if cfg!(test) {
+        return Err(format!("no input device containing {wanted:?}").into());
+    }
     let device = cpal::default_host()
         .input_devices()?
         .find(|d| d.name().is_ok_and(|n| n.contains(wanted)))

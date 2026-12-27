@@ -2,6 +2,8 @@ name: Release
 on:
   push:
     tags: ["v*"]
+  # A run by hand builds and tests without publishing.
+  workflow_dispatch:
 permissions:
   contents: write
 jobs:
@@ -19,6 +21,7 @@ jobs:
         shell: pwsh
         run: Compress-Archive -Path target/release/modemaster-rs.exe, README.md, LICENSE -DestinationPath "modemaster-rs-${env:GITHUB_REF_NAME}-windows-x64.zip"
       - name: Publish
+        if: github.ref_type == 'tag'
         shell: pwsh
         env:
           GH_TOKEN: ${{ github.token }}
