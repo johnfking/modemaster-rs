@@ -2,6 +2,8 @@
 name = "wsjtz-rs"
 version = "0.1.0"
 edition = "2024"
+license = "GPL-3.0-only"
+description = "FT8 and FT4 station app for FlexRadio transceivers"
 
 [dependencies]
 cpal = "0.15"
