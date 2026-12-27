@@ -85,7 +85,7 @@ impl App {
         let view = view.lock().unwrap();
         let mut editing = false;
         let draft = &mut self.draft;
-        ui.horizontal(|ui| {
+        ui.horizontal_wrapped(|ui| {
             for p in [Proto::Ft8, Proto::Ft4] {
                 ui.selectable_value(&mut draft.proto, p, p.label());
             }
@@ -116,7 +116,7 @@ impl App {
                 }
             }
         });
-        ui.horizontal(|ui| {
+        ui.horizontal_wrapped(|ui| {
             ui.label("Band");
             let dial = view.radio.tx_slice().map(|s| s.mhz);
             let band = dial.and_then(log::band_for);
@@ -130,7 +130,7 @@ impl App {
                 }
             });
         });
-        ui.horizontal(|ui| {
+        ui.horizontal_wrapped(|ui| {
             if ui.button("Call CQ").clicked() {
                 self.station.send(Command::CallCq);
             }
@@ -151,7 +151,7 @@ impl App {
             ui.label("Watchdog Minutes");
             ui.add(egui::DragValue::new(&mut draft.watchdog_min).clamp_range(1..=240));
         });
-        ui.horizontal(|ui| {
+        ui.horizontal_wrapped(|ui| {
             ui.label("CQ To");
             let r = ui.add(egui::TextEdit::singleline(&mut draft.cq_to).char_limit(4).hint_text("Any").desired_width(40.0));
             editing |= r.has_focus();
@@ -178,7 +178,7 @@ impl App {
                 ui.weak(format!("| Watchdog {}:{:02}", s / 60, s % 60));
             }
         });
-        ui.horizontal(|ui| {
+        ui.horizontal_wrapped(|ui| {
             let over = view.swr.is_some_and(|s| s > draft.swr_limit);
             ui.label(if view.on_air { "Power" } else { "Last Power" });
             let watts = view.power.unwrap_or(0.0);
@@ -605,31 +605,37 @@ impl App {
             (None, Some((_, call))) => ui.label(format!("Selected: {call}")),
             (None, None) => ui.weak("Click A Station To Select It"),
         };
+        // Three keys share the width of the pane, and grow with it.
+        ui.spacing_mut().item_spacing = egui::vec2(4.0, 3.0);
+        let width = ((ui.available_width() - 2.0 * 4.0) / 3.0).floor().max(70.0);
+        let size = egui::vec2(width, (width * 0.24).clamp(20.0, 32.0));
+        let font = (width / 8.0).clamp(11.0, 15.0);
+        let key_button = |text: String| egui::Button::new(RichText::new(text).size(font)).min_size(size);
         if let Some((line, call)) = &picked {
-            if partner.as_ref() != Some(call) && ui.button(RichText::new(format!("Start Contact With {call}")).strong()).clicked() {
+            let start = RichText::new(format!("Start Contact With {call}")).size(font).strong();
+            let full = egui::vec2(3.0 * width + 2.0 * 4.0, size.y);
+            if partner.as_ref() != Some(call) && ui.add(egui::Button::new(start).min_size(full)).clicked() {
                 self.station.send(Command::Answer(line.clone()));
             }
         }
         let target = partner.is_some() || picked.is_some();
         let line = picked.map(|p| p.0);
-        egui::Grid::new("keys").num_columns(3).spacing([4.0, 3.0]).show(ui, |ui| {
-            for (i, &(key, label, step)) in KEYS.iter().enumerate() {
-                let enabled = target || step == Step::Cq;
-                let button = key_button(format!("F{} {label}", i + 1));
-                let pressed = ui.input(|i| i.key_pressed(key));
-                if ui.add_enabled(enabled, button).clicked() || (enabled && pressed) {
-                    self.station.send(Command::Send(step, line.clone()));
+        for (row, keys) in KEYS.chunks(3).enumerate() {
+            ui.horizontal(|ui| {
+                for (i, &(key, label, step)) in keys.iter().enumerate() {
+                    let enabled = target || step == Step::Cq;
+                    let button = key_button(format!("F{} {label}", row * 3 + i + 1));
+                    let pressed = ui.input(|i| i.key_pressed(key));
+                    if ui.add_enabled(enabled, button).clicked() || (enabled && pressed) {
+                        self.station.send(Command::Send(step, line.clone()));
+                    }
                 }
-                if i % 3 == 2 {
-                    ui.end_row();
-                }
-            }
-            let button = key_button("F7 Log QSO".into());
-            let pressed = ui.input(|i| i.key_pressed(egui::Key::F7));
-            if ui.add_enabled(can_log, button).clicked() || (can_log && pressed) {
-                self.station.send(Command::LogNow);
-            }
-        });
+            });
+        }
+        let pressed = ui.input(|i| i.key_pressed(egui::Key::F7));
+        if ui.add_enabled(can_log, key_button("F7 Log QSO".into())).clicked() || (can_log && pressed) {
+            self.station.send(Command::LogNow);
+        }
     }
 
     fn contact_panel(&mut self, ui: &mut egui::Ui) {
@@ -889,8 +895,8 @@ fn passes_cq_only(line: &Line, me: &str, partner: Option<&str>) -> bool {
 }
 
 /// How a line looks in the contact pane, if it belongs there: ours in yellow,
-/// what is said to us in red, and the station we are calling still calling CQ
-/// in grey. What it says to others is left out.
+/// what is said to us in red, and whatever else the station we are calling
+/// sends, CQ or a reply to another, in grey.
 fn contact_color(line: &Line, me: &str, partner: Option<&str>) -> Option<Color32> {
     if line.ours {
         return Some(Color32::from_rgb(250, 215, 80));
@@ -898,15 +904,11 @@ fn contact_color(line: &Line, me: &str, partner: Option<&str>) -> Option<Color32
     let p = seq::parse(&line.text)?;
     if p.to.as_deref() == Some(me) {
         Some(Color32::from_rgb(255, 90, 80))
-    } else if partner == Some(p.from.as_str()) && p.to.is_none() {
+    } else if partner == Some(p.from.as_str()) {
         Some(Color32::from_gray(140))
     } else {
         None
     }
-}
-
-fn key_button(text: String) -> egui::Button<'static> {
-    egui::Button::new(RichText::new(text).size(11.5)).min_size(egui::vec2(92.0, 18.0))
 }
 
 /// The function keys, in order from F1.
@@ -984,12 +986,12 @@ mod tests {
     }
 
     #[test]
-    fn contact_pane_leaves_out_what_the_partner_says_to_others() {
+    fn contact_pane_greys_what_the_partner_says_to_others() {
         let line = |text: &str| Line { start_ms: 0, snr: 0.0, dt: 0.0, freq: 0.0, text: text.into(), tags: Default::default(), ours: false, band: None };
         let color = |text| contact_color(&line(text), "K1ABC", Some("W9XYZ"));
         assert_eq!(color("CQ W9XYZ EM48"), Some(Color32::from_gray(140)));
         assert_eq!(color("K1ABC W9XYZ -05"), Some(Color32::from_rgb(255, 90, 80)));
-        assert_eq!(color("N0AAA W9XYZ -05"), None);
+        assert_eq!(color("N0AAA W9XYZ -05"), Some(Color32::from_gray(140)));
         assert_eq!(color("CQ N0AAA DM79"), None);
     }
 
