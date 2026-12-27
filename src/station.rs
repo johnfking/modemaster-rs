@@ -12,6 +12,8 @@ use eframe::egui;
 use mfsk_core::decoder::ApMode;
 use mfsk_core::prelude::*;
 
+use crate::auto::WANT_POTA;
+use crate::pota::{self, Activators};
 use crate::audio::{self, Chunk};
 use crate::auto::{is_calling, Auto, Tags, Waiting};
 use crate::band::Proto;
@@ -317,6 +319,10 @@ struct Station {
     alerted: HashMap<(String, &'static str), Instant>,
     /// When to ask PSK Reporter next.
     query_due: Instant,
+    activators: Activators,
+    pota_due: Instant,
+    pota_tx: Sender<Result<Vec<pota::Spot>, String>>,
+    pota_rx: Receiver<Result<Vec<pota::Spot>, String>>,
     spot_tx: Sender<(&'static str, Result<Vec<Report>, String>)>,
     spot_rx: Receiver<(&'static str, Result<Vec<Report>, String>)>,
     /// Readings over the SWR limit in a row, and the last one counted.
@@ -361,6 +367,7 @@ impl Station {
         let proto = config.proto;
         let states = config.states_db.as_deref().and_then(States::open);
         let (spot_tx, spot_rx) = mpsc::channel();
+        let (pota_tx, pota_rx) = mpsc::channel();
         let tx_hz = config.tx_hz;
         let mut station = Self {
             config,
@@ -392,6 +399,10 @@ impl Station {
             query_due: Instant::now() + Duration::from_secs(10),
             spot_tx,
             spot_rx,
+            activators: Activators::default(),
+            pota_due: Instant::now(),
+            pota_tx,
+            pota_rx,
             high_swr: (0, None),
             peak_power: None,
             peak_swr: None,
@@ -719,14 +730,36 @@ impl Station {
         }
     }
 
-    /// Bring the list and the queue up to date with what is now known to hear us.
+    /// Keep the park spots fresh while the POTA filter is ticked.
+    fn query_pota(&mut self) {
+        while let Ok(result) = self.pota_rx.try_recv() {
+            let status = match result {
+                Ok(spots) => {
+                    self.activators = Activators::new(&spots);
+                    self.retag();
+                    let (band, mode) = (self.mhz().and_then(band_for).unwrap_or(""), self.config.proto.label());
+                    format!("POTA Activators Spotted On {band} {mode}: {}", self.activators.count(band, mode))
+                }
+                Err(e) => format!("POTA spots failed: {e}"),
+            };
+            self.view.lock().unwrap().spot_status = status;
+        }
+        if self.config.show.wants & WANT_POTA != 0 && Instant::now() >= self.pota_due {
+            self.pota_due = Instant::now() + pota::EVERY;
+            let out = self.pota_tx.clone();
+            std::thread::spawn(move || drop(out.send(pota::query())));
+        }
+    }
+
+    /// Bring the list and the queue up to date with what is now known of them.
     fn retag(&mut self) {
         let mode = self.config.proto.label();
         let now = unix_ms() / 1000;
-        let heard = &self.heard;
+        let (heard, activators) = (&self.heard, &self.activators);
         let update = |line: &mut Line| {
             if let (Some(band), Some(p)) = (line.band, seq::parse(&line.text)) {
                 line.tags.heard_me = !line.ours && heard.has(&p.from, band, mode, now);
+                line.tags.pota = !line.ours && activators.is(&line.text, &p.from, band, mode);
             }
         };
         self.view.lock().unwrap().lines.iter_mut().for_each(update);
@@ -1088,6 +1121,7 @@ impl Station {
                         self.heard.add(&p.from, band, proto.label(), now);
                     }
                     line.tags.heard_me = self.heard.has(&p.from, band, proto.label(), now);
+                    line.tags.pota = self.activators.is(&line.text, &p.from, band, proto.label());
                 }
 
                 Some((p, line.snr.round() as i32))
@@ -1243,6 +1277,7 @@ impl Station {
         self.start_transmission();
         self.guard_swr();
         self.query_spots();
+        self.query_pota();
         self.serve_udp();
         if let Some(psk) = &mut self.psk {
             psk.tick();

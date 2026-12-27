@@ -15,7 +15,8 @@ waiting room. They are worked in the order they arrived, or drag them into your
 own order, skip one for later, or remove it.
 
 **See what is worth calling.** Each decode is tagged and coloured: new DXCC, new
-band, new grid, new call, on your watch list, or heard you already. Filter the
+band, new grid, new call, on your watch list, in a park (CQ POTA, or spotted on
+pota.app while that filter is ticked), or heard you already. Filter the
 list by any of those, by continent, or to CQs only. Anyone calling you always
 shows.
 

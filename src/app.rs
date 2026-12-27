@@ -1118,6 +1118,9 @@ fn kinds_of(line: &Line, me: &str, partner: Option<&str>) -> Vec<Kind> {
     if tags.watched {
         kinds.push(Kind::Watched);
     }
+    if tags.pota {
+        kinds.push(Kind::Pota);
+    }
     if tags.worked {
         kinds.push(Kind::Worked);
         return kinds;

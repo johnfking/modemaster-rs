@@ -11,6 +11,7 @@ mod band;
 mod config;
 mod cty;
 mod log;
+mod pota;
 mod psk;
 mod radio;
 mod seq;

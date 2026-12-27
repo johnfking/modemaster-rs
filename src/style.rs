@@ -16,9 +16,10 @@ pub enum Kind {
     NewGrid,
     Cq,
     NewCall,
+    Pota,
 }
 
-pub const KINDS: [Kind; 11] = [
+pub const KINDS: [Kind; 12] = [
     Kind::MyTx,
     Kind::CurrentQso,
     Kind::CallingMe,
@@ -30,6 +31,7 @@ pub const KINDS: [Kind; 11] = [
     Kind::NewGrid,
     Kind::Cq,
     Kind::NewCall,
+    Kind::Pota,
 ];
 
 impl Kind {
@@ -46,6 +48,7 @@ impl Kind {
             Kind::NewGrid => "New Grid",
             Kind::Cq => "CQ",
             Kind::NewCall => "New Call",
+            Kind::Pota => "POTA",
         }
     }
 
@@ -82,6 +85,7 @@ impl Default for Styles {
             s(160, 85, 10, true),
             s(25, 100, 45, false),
             s(30, 70, 130, true),
+            s(70, 105, 30, true),
         ])
     }
 }

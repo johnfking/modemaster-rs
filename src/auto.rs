@@ -25,6 +25,8 @@ pub struct Tags {
     pub heard_me: bool,
     /// On the watch list.
     pub watched: bool,
+    /// Activating a park, by its own CQ or a pota.app spot.
+    pub pota: bool,
     /// Never worked on any band.
     pub new_call: bool,
     pub new_entity: bool,
@@ -135,7 +137,9 @@ impl Filter {
 }
 
 /// The things the activity list can be narrowed to.
-pub const WANTS: [&str; 6] = ["Hears Me", "New DXCC", "New Band DXCC", "New Grid", "New Call", "Watched"];
+pub const WANTS: [&str; 7] = ["Hears Me", "New DXCC", "New Band DXCC", "New Grid", "New Call", "Watched", "POTA"];
+/// The bit of [`Show::wants`] for POTA, which also turns on fetching spots.
+pub const WANT_POTA: u8 = 1 << 6;
 
 /// What the activity list is narrowed to. Nothing ticked shows everything.
 #[derive(Clone, Copy, Default, PartialEq, Debug)]
@@ -166,7 +170,7 @@ impl Show {
 
     /// Whether a message from a station like this passes.
     pub fn passes(&self, is_cq: bool, tags: &Tags) -> bool {
-        let has = [tags.heard_me, tags.new_entity, tags.new_entity_band, tags.new_grid, tags.new_call, tags.watched];
+        let has = [tags.heard_me, tags.new_entity, tags.new_entity_band, tags.new_grid, tags.new_call, tags.watched, tags.pota];
         let wanted = self.wants == 0 || has.iter().enumerate().any(|(i, on)| *on && self.wants & (1 << i) != 0);
         let here = self.continents == 0
             || tags.continent.as_deref().and_then(|c| CONTINENTS.iter().position(|x| *x == c)).is_some_and(|i| self.continents & (1 << i) != 0);
