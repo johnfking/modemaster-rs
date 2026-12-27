@@ -26,3 +26,22 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: gh release create $env:GITHUB_REF_NAME (Get-Item modemaster-rs-*.zip).FullName --title $env:GITHUB_REF_NAME --generate-notes
+
+  # After Windows, which creates the release this one adds to.
+  linux:
+    needs: windows
+    # The oldest runner on offer, so the program runs on more distributions.
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/checkout@v7
+      - run: sudo apt-get update && sudo apt-get install -y libasound2-dev libxkbcommon-dev pkg-config
+      - run: rustup update stable
+      - run: cargo test --release --locked
+      - run: cargo build --release --locked
+      - name: Package
+        run: tar -czf "modemaster-rs-${GITHUB_REF_NAME}-linux-x64.tar.gz" README.md LICENSE -C target/release modemaster-rs
+      - name: Publish
+        if: github.ref_type == 'tag'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release upload "$GITHUB_REF_NAME" modemaster-rs-*.tar.gz

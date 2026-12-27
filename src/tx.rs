@@ -61,7 +61,11 @@ impl Card {
             .map_err(|e| text(&e))?
             .find(|d| d.name().is_ok_and(|n| n.contains(wanted)))
             .ok_or_else(|| format!("no output device containing {wanted:?}"))?;
-        let config = device.default_output_config().map_err(|e| text(&e))?;
+        let mut config = device.default_output_config().map_err(|e| text(&e))?;
+        if config.sample_rate().0 != TX_RATE || config.sample_format() != cpal::SampleFormat::F32 {
+            let offered = device.supported_output_configs().map_err(|e| text(&e))?;
+            config = crate::audio::at_48k(offered).unwrap_or(config);
+        }
         if config.sample_rate().0 != TX_RATE || config.sample_format() != cpal::SampleFormat::F32 {
             return Err(format!("{wanted} must be 48000 Hz float, not {} Hz {:?}", config.sample_rate().0, config.sample_format()));
         }

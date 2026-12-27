@@ -37,7 +37,7 @@ CW and RTTY are planned. Today it does FT8 and FT4.
 
 ## What you need
 
-- Windows 10 or 11, 64-bit
+- Windows 10 or 11, 64-bit. A Linux build is experimental: see below
 - A FlexRadio running SmartSDR, with DAX audio
 - An accurate PC clock
 - Optional: an installed copy of WSJT-X. Its callsign, grid and radio address are
@@ -52,9 +52,26 @@ CW and RTTY are planned. Today it does FT8 and FT4.
    signed.
 4. Open **Settings** and check your callsign, grid, radio address and audio input.
 
+## Linux (experimental)
+
+The Linux build has not been tried with a radio. SmartSDR and DAX are Windows
+only, so you need something else to run the slice and to carry its audio, such
+as a third-party DAX client like nDAX.
+
+The app reaches PulseAudio or PipeWire through ALSA's `pulse` device. Set both
+the audio input and output to `pulse` in **Settings**, and name the radio's
+devices when you start it, so transmit audio cannot go to your speakers:
+
+```
+PULSE_SOURCE=<radio receive source> PULSE_SINK=<radio transmit sink> ./modemaster-rs
+```
+
+`pactl list short sources` and `pactl list short sinks` show the names.
+
 ## Building
 
-With a current stable Rust toolchain on Windows:
+With a current stable Rust toolchain (on Linux, install the ALSA and xkbcommon
+development packages first):
 
 ```
 cargo build --release

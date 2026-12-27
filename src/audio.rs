@@ -19,6 +19,16 @@ pub struct Chunk {
     pub at: SystemTime,
 }
 
+/// The float configuration at 48 kHz with the fewest channels, if the device has one.
+pub fn at_48k(configs: impl Iterator<Item = cpal::SupportedStreamConfigRange>) -> Option<cpal::SupportedStreamConfig> {
+    let rate = cpal::SampleRate(48_000);
+    configs
+        .filter(|c| c.sample_format() == cpal::SampleFormat::F32)
+        .filter(|c| c.min_sample_rate() <= rate && rate <= c.max_sample_rate())
+        .min_by_key(|c| c.channels())
+        .map(|c| c.with_sample_rate(rate))
+}
+
 /// Open the first input whose name contains `wanted`. Audio flows until the stream is dropped.
 pub fn open(
     wanted: &str,
@@ -33,7 +43,11 @@ pub fn open(
         .input_devices()?
         .find(|d| d.name().is_ok_and(|n| n.contains(wanted)))
         .ok_or_else(|| format!("no input device containing {wanted:?}"))?;
-    let config = device.default_input_config()?;
+    let mut config = device.default_input_config()?;
+    // Linux often offers 44.1 kHz first even when the device can do 48.
+    if config.sample_rate().0 % RATE != 0 || config.sample_format() != cpal::SampleFormat::F32 {
+        config = at_48k(device.supported_input_configs()?).unwrap_or(config);
+    }
     let rate = config.sample_rate().0;
     // Integer decimation keeps this simple; DAX and Windows run at 48 kHz.
     if rate % RATE != 0 {

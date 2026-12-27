@@ -91,9 +91,12 @@ impl Config {
     }
 
     pub fn load(storage: Option<&dyn eframe::Storage>) -> Self {
-        let local = PathBuf::from(std::env::var_os("LOCALAPPDATA").unwrap_or_else(|| ".".into()));
+        let local = data_dir();
         let wsjtx = local.join("WSJT-X");
-        let ini = std::fs::read_to_string(wsjtx.join("WSJT-X.ini")).unwrap_or_default();
+        // Windows keeps the settings beside the log; Linux keeps them apart.
+        let ini = std::fs::read_to_string(wsjtx.join("WSJT-X.ini"))
+            .or_else(|_| std::fs::read_to_string(home().join(".config").join("WSJT-X.ini")))
+            .unwrap_or_default();
         let get = |key: &str, ini_key: &str, default: &str| {
             storage
                 .and_then(|s| s.get_string(key))
@@ -114,7 +117,7 @@ impl Config {
             watchdog_s: (number("watchdog_s", 60.0) as u32).clamp(15, 300),
             log_path: local.join("modemaster-rs").join("log.adi"),
             wsjtx_log: Some(wsjtx.join("wsjtx_log.adi")),
-            cty: [wsjtx.join("cty.dat"), r"D:\WSJT\wsjtz\share\wsjtx\cty.dat".into(), r"C:\WSJT\wsjtx\share\wsjtx\cty.dat".into()]
+            cty: [wsjtx.join("cty.dat"), r"D:\WSJT\wsjtz\share\wsjtx\cty.dat".into(), r"C:\WSJT\wsjtx\share\wsjtx\cty.dat".into(), "/usr/share/wsjtx/cty.dat".into()]
                 .into_iter()
                 .find(|p| p.exists()),
             filter: Filter::load(|key| storage.and_then(|s| s.get_string(key))),
@@ -129,7 +132,7 @@ impl Config {
             swr_limit: number("swr_limit", 2.5),
             look: Look::load(|key| storage.and_then(|s| s.get_string(key))),
             watch: Watch::load(|key| storage.and_then(|s| s.get_string(key))),
-            states_db: [wsjtx.join("USState.db"), r"D:\WSJT\wsjtz\share\wsjtx\USState.db".into(), r"C:\WSJT\wsjtx\share\wsjtx\USState.db".into()]
+            states_db: [wsjtx.join("USState.db"), r"D:\WSJT\wsjtz\share\wsjtx\USState.db".into(), r"C:\WSJT\wsjtx\share\wsjtx\USState.db".into(), "/usr/share/wsjtx/USState.db".into()]
                 .into_iter()
                 .find(|p| p.exists()),
             styles: Styles::load(|key| storage.and_then(|s| s.get_string(key))),
@@ -173,6 +176,17 @@ impl Config {
         storage.set_string("udp_accept", self.udp_accept.to_string());
         storage.set_string("psk_on", self.psk_on.to_string());
     }
+}
+
+fn home() -> PathBuf {
+    PathBuf::from(std::env::var_os("HOME").unwrap_or_else(|| ".".into()))
+}
+
+/// Where logs live: the local app data folder on Windows, the XDG one elsewhere.
+fn data_dir() -> PathBuf {
+    std::env::var_os("LOCALAPPDATA")
+        .or_else(|| std::env::var_os("XDG_DATA_HOME"))
+        .map_or_else(|| home().join(".local").join("share"), PathBuf::from)
 }
 
 #[cfg(test)]
