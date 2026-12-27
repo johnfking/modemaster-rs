@@ -72,6 +72,19 @@ impl App {
             };
         });
         ui.horizontal(|ui| {
+            ui.label("Band");
+            let dial = view.radio.tx_slice().map(|s| s.mhz);
+            let band = dial.and_then(log::band_for);
+            ui.add_enabled_ui(dial.is_some(), |ui| {
+                for &(name, mhz) in draft.proto.dials() {
+                    let button = ui.selectable_label(band == Some(name), name);
+                    if button.on_hover_text(format!("{mhz:.4} MHz")).clicked() {
+                        self.station.send(Command::Band(name));
+                    }
+                }
+            });
+        });
+        ui.horizontal(|ui| {
             let mut field = |ui: &mut egui::Ui, label: &str, text: &mut String, width: f32| {
                 ui.label(label);
                 let r = ui.add(egui::TextEdit::singleline(text).desired_width(width));

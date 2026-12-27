@@ -93,6 +93,8 @@ pub enum Command {
     /// Turn Auto CQ and Auto Call on or off.
     Auto { cq: bool, call: bool },
     Hop(bool),
+    /// Go to this band's usual frequency for the mode in use.
+    Band(&'static str),
     /// The operator is at the window: restart the watchdog.
     Touch,
     Halt,
@@ -246,6 +248,8 @@ struct Station {
     hop_since: Option<Instant>,
     retuned: Option<Instant>,
     band: Option<&'static str>,
+    /// A band change waiting for the transmitter to unkey.
+    tune_to: Option<(&'static str, f64)>,
     /// The transmit tone in use.
     tx_hz: f32,
     /// What was last on the air in even and odd periods.
@@ -295,6 +299,7 @@ impl Station {
             hop_since: None,
             retuned: None,
             band: None,
+            tune_to: None,
             tx_hz,
             occupied: [None, None],
             logged: 0,
@@ -435,6 +440,7 @@ impl Station {
                 }
                 if old.proto != self.config.proto {
                     self.halt(None);
+                    self.follow_mode(old.proto);
                     let p = self.config.proto;
                     self.buffer = SlotBuffer::new(p.period_ms(), p.decode_at_ms());
                 }
@@ -497,6 +503,19 @@ impl Station {
                 }
             }
             Command::Hop(on) => self.hop_since = on.then(Instant::now),
+            Command::Band(band) => {
+                let dial = self.config.proto.dials().iter().find(|d| d.0 == band);
+                match (dial, self.mhz()) {
+                    (Some(&(band, mhz)), Some(_)) => {
+                        // Nothing carries over to the new band, least of all transmitting.
+                        self.halt(None);
+                        self.hop_since = None;
+                        self.tune_to = Some((band, mhz));
+                    }
+                    (None, _) => self.view.lock().unwrap().status = format!("No {} frequency for {band}", self.config.proto.label()),
+                    (_, None) => self.view.lock().unwrap().status = "No transmit slice to tune".into(),
+                }
+            }
             Command::Touch => {}
         }
     }
@@ -607,10 +626,24 @@ impl Station {
         }
         self.qso = None;
         self.auto.queue.clear();
-        self.radio.tune(to);
+        self.retune(band, to);
+        self.view.lock().unwrap().status = format!("Hopping to {band}");
+    }
+
+    fn retune(&mut self, band: &'static str, mhz: f64) {
+        self.radio.tune(mhz);
         self.band = Some(band);
         self.retuned = Some(Instant::now());
-        self.view.lock().unwrap().status = format!("Hopping to {band}");
+        self.occupied = [None, None];
+    }
+
+    /// On the old mode's usual frequency, move to the new mode's on the same band.
+    fn follow_mode(&mut self, old: Proto) {
+        let Some(now) = self.mhz() else { return };
+        let Some(&(band, _)) = old.dials().iter().find(|d| (d.1 - now).abs() < 0.0005) else { return };
+        if let Some(&(band, mhz)) = self.config.proto.dials().iter().find(|d| d.0 == band) {
+            self.tune_to = Some((band, mhz));
+        }
     }
 
     /// A change of band by hand ends whatever was going on there.
@@ -770,6 +803,13 @@ impl Station {
         if let Some(e) = self.transmitter.error() {
             self.halt(None);
             self.view.lock().unwrap().error = Some(format!("transmit: {e}"));
+        }
+        // The radio ignores tuning while keyed, so wait for the unkey.
+        if !self.transmitter.on_air() {
+            if let Some((band, mhz)) = self.tune_to.take() {
+                self.retune(band, mhz);
+                self.view.lock().unwrap().status = format!("{band}: {mhz:.4} MHz");
+            }
         }
         self.watch_band();
         let watchdog = Duration::from_secs(u64::from(self.config.watchdog_min) * 60);
@@ -979,6 +1019,28 @@ mod tests {
         station.command(Command::CallCq);
         assert_eq!(station.qso.as_ref().unwrap().message(), "CQ POTA K1ABC FN42");
         assert!(station.tx_hz + 50.0 < 1480.0 || station.tx_hz > 1580.0, "{}", station.tx_hz);
+    }
+
+    #[test]
+    fn band_buttons_and_mode_changes_set_the_frequency() {
+        let (mut station, _played, commands) = station("band");
+        let settle = |station: &mut Station, mhz: f64| {
+            station.tick();
+            let start = Instant::now();
+            while station.mhz() != Some(mhz) {
+                assert!(start.elapsed() < Duration::from_secs(5), "at {:?}, not {mhz}", station.mhz());
+                std::thread::sleep(Duration::from_millis(10));
+            }
+        };
+        station.command(Command::Auto { cq: true, call: false });
+        station.command(Command::Band("40m"));
+        assert!(!station.auto.cq && station.qso.is_none(), "changing band stops transmitting");
+        settle(&mut station, 7.0475);
+        let mut config = station.config.clone();
+        config.proto = Proto::Ft8;
+        station.command(Command::Configure(config));
+        settle(&mut station, 7.074);
+        assert!(commands.try_iter().any(|c| c == "slice tune 0 7.074000"));
     }
 
     #[test]
