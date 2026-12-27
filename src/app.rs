@@ -724,6 +724,7 @@ impl App {
             .take(30)
             .collect();
         rows.reverse();
+        let mut work = None;
         egui::ScrollArea::vertical().auto_shrink([false, false]).stick_to_bottom(true).show(ui, |ui| {
             let mut station = None;
             for line in rows {
@@ -746,10 +747,38 @@ impl App {
                 let db = if line.ours { " TX".to_string() } else { format!("{:>3.0}", line.snr) };
                 let text = RichText::new(format!("{}  {db}  {}", hhmmss(line.start_ms / 1000), line.text)).monospace();
                 if let Some(color) = contact_color(line, me, view.partner.as_deref()) {
-                    ui.label(text.color(color));
+                    let label = egui::Label::new(text.color(color)).selectable(false).sense(egui::Sense::click());
+                    let response = ui.add(label);
+                    // Answering takes something they sent, so a line of ours
+                    // stands for their latest.
+                    let call = station.as_deref().unwrap_or("");
+                    let from_them = |l: &Line| !l.ours && seq::parse(&l.text).is_some_and(|p| p.from == call);
+                    let Some(theirs) = Some(line).filter(|l| from_them(l)).or_else(|| view.lines.iter().rev().find(|l| from_them(l))) else { continue };
+                    if view.partner.as_deref() == Some(call) {
+                        continue;
+                    }
+                    let response = response.on_hover_text("Double click to work this station.");
+                    if response.double_clicked() {
+                        work = Some((Command::Answer(theirs.clone()), theirs.clone()));
+                    }
+                    response.context_menu(|ui| {
+                        if ui.button(format!("Work {call} Now")).clicked() {
+                            work = Some((Command::Answer(theirs.clone()), theirs.clone()));
+                            ui.close_menu();
+                        }
+                        if ui.button("Work Next").clicked() {
+                            work = Some((Command::Queue(theirs.clone()), theirs.clone()));
+                            ui.close_menu();
+                        }
+                    });
                 }
             }
         });
+        drop(view);
+        if let Some((command, line)) = work {
+            self.selected = Some(line);
+            self.station.send(command);
+        }
     }
 
     fn log_window(&mut self, ctx: &egui::Context) {
