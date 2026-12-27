@@ -1,10 +1,10 @@
 //! FT8/FT4 station, plus the phase 0 tools that compare mfsk-core with jt9.
 //!
-//!   wsjtz-rs                                                      (the station window)
-//!   wsjtz-rs devices
-//!   wsjtz-rs record  <dir> [--slots 40] [--device "DAX RX 1"]     (receive only)
-//!   wsjtz-rs synth   <dir>                                        (noisy test slots)
-//!   wsjtz-rs compare <dir> [--ap] [--jt9 D:\WSJT\wsjtz\bin\jt9.exe]
+//!   modemaster-rs                                                      (the station window)
+//!   modemaster-rs devices
+//!   modemaster-rs record  <dir> [--slots 40] [--device "DAX RX 1"]     (receive only)
+//!   modemaster-rs synth   <dir>                                        (noisy test slots)
+//!   modemaster-rs compare <dir> [--ap] [--jt9 D:\WSJT\wsjtz\bin\jt9.exe]
 
 mod app;
 mod band;
@@ -66,7 +66,7 @@ fn main() -> Result<()> {
             let ap = if args.iter().any(|a| a == "--ap") { ApMode::Full } else { ApMode::Off };
             compare::run(&dir()?, &PathBuf::from(jt9), ap)
         }
-        _ => Err("usage: wsjtz-rs [devices | record <dir> | synth <dir> | compare <dir>]".into()),
+        _ => Err("usage: modemaster-rs [devices | record <dir> | synth <dir> | compare <dir>]".into()),
     }
 }
 

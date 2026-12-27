@@ -17,9 +17,9 @@ jobs:
       - run: cargo build --release --locked
       - name: Package
         shell: pwsh
-        run: Compress-Archive -Path target/release/wsjtz-rs.exe, README.md, LICENSE -DestinationPath "wsjtz-rs-${env:GITHUB_REF_NAME}-windows-x64.zip"
+        run: Compress-Archive -Path target/release/modemaster-rs.exe, README.md, LICENSE -DestinationPath "modemaster-rs-${env:GITHUB_REF_NAME}-windows-x64.zip"
       - name: Publish
         shell: pwsh
         env:
           GH_TOKEN: ${{ github.token }}
-        run: gh release create $env:GITHUB_REF_NAME (Get-Item wsjtz-rs-*.zip).FullName --title $env:GITHUB_REF_NAME --generate-notes
+        run: gh release create $env:GITHUB_REF_NAME (Get-Item modemaster-rs-*.zip).FullName --title $env:GITHUB_REF_NAME --generate-notes

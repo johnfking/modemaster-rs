@@ -224,7 +224,7 @@ fn run(address: &str, keys: &mpsc::Receiver<Request>, state: &Mutex<State>, keye
         writer.write_all(format!("C{seq}|{command}\n").as_bytes()).map_err(fail)?;
         Ok(seq)
     };
-    send("client program wsjtz-rs")?;
+    send("client program modemaster-rs")?;
     let udp = UdpSocket::bind("0.0.0.0:0").map_err(fail)?;
     udp.set_nonblocking(true).map_err(fail)?;
     send(&format!("client udpport {}", udp.local_addr().map_err(fail)?.port()))?;

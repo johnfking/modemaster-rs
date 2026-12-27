@@ -112,7 +112,7 @@ impl Config {
             tx_hz: number("tx_hz", 1500.0),
             level: number("level", 0.5),
             watchdog_s: (number("watchdog_s", 60.0) as u32).clamp(15, 300),
-            log_path: local.join("wsjtz-rs").join("log.adi"),
+            log_path: local.join("modemaster-rs").join("log.adi"),
             wsjtx_log: Some(wsjtx.join("wsjtx_log.adi")),
             cty: [wsjtx.join("cty.dat"), r"D:\WSJT\wsjtz\share\wsjtx\cty.dat".into(), r"C:\WSJT\wsjtx\share\wsjtx\cty.dat".into()]
                 .into_iter()

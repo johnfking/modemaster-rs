@@ -174,7 +174,7 @@ impl Logbook {
             }
             match import.filter(|p| p.exists()) {
                 Some(from) => std::fs::copy(from, path).map(drop)?,
-                None => std::fs::write(path, "wsjtz-rs log\n<eoh>\n")?,
+                None => std::fs::write(path, "modemaster-rs log\n<eoh>\n")?,
             }
         }
         let mut log = Self { path: path.into(), cty, calls: Worked::new(), grids: Worked::new(), entities: Worked::new() };
@@ -239,7 +239,7 @@ mod tests {
 
     #[test]
     fn imports_appends_and_remembers() {
-        let dir = std::env::temp_dir().join(format!("wsjtz-rs-log-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("modemaster-rs-log-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         let theirs = dir.join("wsjtx_log.adi");

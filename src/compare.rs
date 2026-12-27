@@ -25,7 +25,7 @@ pub fn run(dir: &Path, jt9: &Path, ap: ApMode) -> Result<()> {
         return Err(format!("no .wav files in {}", dir.display()).into());
     }
     // jt9 drops wisdom and state files where it is told to; keep them out of the way.
-    let scratch = std::env::temp_dir().join("wsjtz-rs-jt9");
+    let scratch = std::env::temp_dir().join("modemaster-rs-jt9");
     std::fs::create_dir_all(&scratch)?;
 
     let (lo, hi) = AnyDecoder::with_defaults(Mode::Ft8).params().band_hz;

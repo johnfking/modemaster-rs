@@ -1170,6 +1170,20 @@ mod tests {
     }
 
     #[test]
+    fn carries_old_files_over_once() {
+        let root = std::env::temp_dir().join(format!("modemaster-rs-carry-{}", std::process::id()));
+        std::fs::create_dir_all(root.join("wsjtz-rs")).unwrap();
+        std::fs::write(root.join("wsjtz-rs/log.adi"), "old").unwrap();
+        carry_over(&root, "log.adi");
+        let new = root.join("modemaster-rs/log.adi");
+        assert_eq!(std::fs::read_to_string(&new).unwrap(), "old");
+        std::fs::write(&new, "newer").unwrap();
+        carry_over(&root, "log.adi");
+        assert_eq!(std::fs::read_to_string(&new).unwrap(), "newer");
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
     fn links_a_call_to_its_licensed_part() {
         assert_eq!(qrz_url("W9XYZ").as_deref(), Some("https://www.qrz.com/db/W9XYZ"));
         assert_eq!(qrz_url("VP8/K1ABC/P").as_deref(), Some("https://www.qrz.com/db/K1ABC"));
@@ -1228,13 +1242,32 @@ impl eframe::App for App {
     }
 }
 
+/// Bring settings and the log across from the name the app used to have. The
+/// old files stay where they are.
+fn carry_over(root: &std::path::Path, file: &str) {
+    let (old, new) = (root.join("wsjtz-rs").join(file), root.join("modemaster-rs").join(file));
+    if new.exists() || !old.exists() {
+        return;
+    }
+    let copied = new.parent().map_or(Ok(()), std::fs::create_dir_all).and_then(|()| std::fs::copy(&old, &new));
+    if let Err(e) = copied {
+        eprintln!("could not bring {} across: {e}", old.display());
+    }
+}
+
 pub fn run() -> eframe::Result<()> {
+    for (root, file) in [("APPDATA", "data/app.ron"), ("LOCALAPPDATA", "log.adi")] {
+        if let Some(root) = std::env::var_os(root) {
+            carry_over(std::path::Path::new(&root), file);
+        }
+    }
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_inner_size([1360.0, 860.0])
             .with_min_inner_size([820.0, 560.0])
-            .with_title("wsjtz-rs"),
+            .with_title("ModeMaster RS")
+            .with_icon(eframe::icon_data::from_png_bytes(include_bytes!("../assets/logo.png")).expect("the built-in logo is a PNG")),
         ..Default::default()
     };
-    eframe::run_native("wsjtz-rs", options, Box::new(|cc| Box::new(App::new(cc))))
+    eframe::run_native("modemaster-rs", options, Box::new(|cc| Box::new(App::new(cc))))
 }

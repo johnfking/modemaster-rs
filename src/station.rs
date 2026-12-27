@@ -1344,7 +1344,7 @@ mod tests {
     }
 
     fn config(name: &str, address: String) -> Config {
-        let dir = std::env::temp_dir().join(format!("wsjtz-rs-{name}-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("modemaster-rs-{name}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         Config {
             proto: Proto::Ft4,

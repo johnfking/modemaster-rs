@@ -1,12 +1,38 @@
-# wsjtz-rs
+![ModeMaster RS](assets/banner.png)
 
-An FT8 and FT4 station app for FlexRadio transceivers, written in Rust. It is
-inspired by WSJT-Z and WSJT-X but is not affiliated with either. Decoding and
-encoding come from [mfsk-core](https://crates.io/crates/mfsk-core).
+**Work the band without fighting your software.** ModeMaster RS is an FT8 and
+FT4 station app for FlexRadio transceivers, built in Rust, that puts the
+waterfall, the band activity and the contact in hand in one window.
 
-This is early software. It keys your transmitter and can work stations on its
-own, so stay at the controls, follow your licence conditions, and try it into a
-dummy load first. Several transmit features have not yet been proven on air.
+> Early software. It keys your transmitter and can work stations on its own, so
+> stay at the controls, follow your licence conditions, and try it into a dummy
+> load first. Several transmit features have not yet been proven on air.
+
+## Highlights
+
+**Run a pileup, not a scramble.** Stations calling you wait in a numbered
+waiting room. They are worked in the order they arrived, or drag them into your
+own order, skip one for later, or remove it.
+
+**See what is worth calling.** Each decode is tagged and coloured: new DXCC, new
+band, new grid, new call, on your watch list, or heard you already. Filter the
+list by any of those, by continent, or to CQs only. Anyone calling you always
+shows.
+
+**Keep your eyes on the contact.** A separate pane follows the exchange in hand,
+marks it when it is logged, and links each callsign to QRZ.com.
+
+**Let it help.** Auto CQ and Auto Call, with stations that have heard you first
+if you wish. A per-contact watchdog moves on from stations that stop answering.
+
+**Protect the radio.** Transmit stops if SWR passes your limit.
+
+**Play well with others.** ADIF logging, WSJT-X UDP messages for GridTracker and
+similar, and optional PSK Reporter upload and lookup.
+
+## Roadmap
+
+CW and RTTY are planned. Today it does FT8 and FT4.
 
 ## What you need
 
@@ -21,26 +47,21 @@ dummy load first. Several transmit features have not yet been proven on air.
 
 1. Download the latest zip from the Releases page and unpack it.
 2. In SmartSDR, start DAX and give your slice a DAX RX and TX channel.
-3. Run `wsjtz-rs.exe`. Windows may warn you, because the program is not signed.
+3. Run `modemaster-rs.exe`. Windows may warn you, because the program is not
+   signed.
 4. Open **Settings** and check your callsign, grid, radio address and audio input.
-
-## Features
-
-- Waterfall, decode list with filters and tags, and a view of the contact in hand
-- Call CQ, answer, or let Auto CQ and Auto Call work stations
-- Waiting room for stations calling you, with reordering, skip and remove
-- Per-contact watchdog and a high SWR cut-off
-- ADIF logging, WSJT-X UDP messages (for GridTracker and similar), and optional
-  PSK Reporter upload and lookup
 
 ## Building
 
-With a current stable Rust toolchain:
+With a current stable Rust toolchain on Windows:
 
 ```
 cargo build --release
 ```
 
-## Licence
+## Credits and licence
+
+Decoding and encoding come from [mfsk-core](https://crates.io/crates/mfsk-core).
+The app is inspired by WSJT-Z and WSJT-X and is not affiliated with either.
 
 GPL-3.0-only. See [LICENSE](LICENSE).

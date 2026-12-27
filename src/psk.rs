@@ -78,7 +78,7 @@ fn datagram(h: Header, my_call: &str, my_grid: &str, spots: &[Spot], templates: 
     let mut receiver = Vec::new();
     text(&mut receiver, my_call);
     text(&mut receiver, my_grid);
-    text(&mut receiver, concat!("wsjtz-rs ", env!("CARGO_PKG_VERSION")));
+    text(&mut receiver, concat!("modemaster-rs ", env!("CARGO_PKG_VERSION")));
     out.extend(set(0x9992, &receiver));
     let mut records = Vec::new();
     for s in spots {

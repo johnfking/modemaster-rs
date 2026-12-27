@@ -1,8 +1,9 @@
 [package]
-name = "wsjtz-rs"
+name = "modemaster-rs"
 version = "0.1.0"
 edition = "2024"
 license = "GPL-3.0-only"
+build = "build.rs"
 description = "FT8 and FT4 station app for FlexRadio transceivers"
 
 [dependencies]
@@ -14,3 +15,6 @@ eframe = { version = "0.27", default-features = false, features = ["glow", "defa
 hound = "3.5.1"
 mfsk-core = "0.18.0"
 rustfft = "6"
+
+[target.'cfg(windows)'.build-dependencies]
+winresource = "0.1"

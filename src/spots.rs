@@ -78,7 +78,7 @@ fn url(my_call: &str, mode: &str) -> String {
 /// Ask who has heard us lately. Blocks; call from its own thread.
 pub fn query(my_call: &str, mode: &str) -> Result<Vec<Report>, String> {
     let body = ureq::get(&url(my_call, mode))
-        .set("User-Agent", "wsjtz-rs")
+        .set("User-Agent", "modemaster-rs")
         .timeout(Duration::from_secs(30))
         .call()
         .map_err(|e| e.to_string())?

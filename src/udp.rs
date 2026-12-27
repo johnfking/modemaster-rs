@@ -4,7 +4,7 @@
 use std::net::{IpAddr, SocketAddr, ToSocketAddrs, UdpSocket};
 use std::time::{Duration, Instant};
 
-pub const ID: &str = "wsjtz-rs";
+pub const ID: &str = "modemaster-rs";
 const MAGIC: u32 = 0xadbc_cbda;
 const SCHEMA: u32 = 2;
 const HEARTBEAT_EVERY: Duration = Duration::from_secs(15);
@@ -258,8 +258,8 @@ pub mod tests {
         let mut w = Writer::new(HEARTBEAT);
         w.time(86_400 + 3_661);
         let expect: Vec<u8> = [
-            &[0xad, 0xbc, 0xcb, 0xda, 0, 0, 0, 2, 0, 0, 0, 0, 0, 0, 0, 8][..],
-            b"wsjtz-rs",
+            &[0xad, 0xbc, 0xcb, 0xda, 0, 0, 0, 2, 0, 0, 0, 0, 0, 0, 0, 13][..],
+            b"modemaster-rs",
             &2_440_589u64.to_be_bytes(),
             &3_661_000u32.to_be_bytes(),
             &[1],
