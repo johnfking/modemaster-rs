@@ -12,7 +12,7 @@ use mfsk_core::decoder::ApMode;
 use mfsk_core::prelude::*;
 
 use crate::audio::{self, Chunk};
-use crate::auto::{is_calling, Auto, Tags};
+use crate::auto::{is_calling, Auto, Tags, Waiting};
 use crate::band::Proto;
 use crate::config::Config;
 use crate::cty::Cty;
@@ -89,8 +89,8 @@ pub struct View {
     pub log_path: PathBuf,
     pub auto_cq: bool,
     pub auto_call: bool,
-    /// Who is waiting, and whether the operator put them there.
-    pub queue: Vec<(String, bool)>,
+    /// The stations calling us that are waiting their turn.
+    pub queue: Vec<Waiting<Line>>,
     /// Seconds until the next band hop, when hopping.
     pub hop_in: Option<u64>,
     /// Seconds until the watchdog stops transmitting.
@@ -746,6 +746,7 @@ impl Station {
         self.auto.remove(&heard.from);
         self.sends = Default::default();
         self.pick_tx_spot();
+        self.end_qso();
         self.qso = Some(qso);
     }
 
@@ -1020,6 +1021,9 @@ impl Station {
             }
         }
 
+        // Those who stopped calling leave the waiting room.
+        self.auto.expire(now);
+
         // Only the other station's periods say anything about the QSO.
         let theirs = (start_ms / proto.period_ms()) % 2 != self.parity;
         if let Some(qso) = self.qso.as_mut().filter(|_| theirs) {
@@ -1145,7 +1149,7 @@ impl Station {
         view.log_path = self.config.log_path.clone();
         view.auto_cq = self.auto.cq;
         view.auto_call = self.auto.call;
-        view.queue = self.auto.queue.iter().map(|w| (w.call.clone(), w.manual)).collect();
+        view.queue = self.auto.queue.clone();
         let dwell = Duration::from_secs(u64::from(self.config.hop_min.max(1)) * 60);
         view.hop_in = self.hop_since.map(|t| dwell.saturating_sub(t.elapsed()).as_secs());
         view.watchdog_in = (self.qso.is_some() || self.auto.on()).then(|| watchdog.saturating_sub(self.touched.elapsed()).as_secs());
@@ -1325,6 +1329,8 @@ mod tests {
         assert_eq!(partner(&station).as_deref(), Some("W9XYZ"));
         hear(&mut station, &["K1ABC W9XYZ R-05", "K1ABC N0AAA DM79"]);
         assert_eq!(station.auto.queue.len(), 1);
+        station.tick();
+        assert_eq!(station.view.lock().unwrap().queue[0].line.text, "K1ABC N0AAA DM79");
         hear(&mut station, &["K1ABC W9XYZ 73"]);
         assert_eq!(partner(&station).as_deref(), Some("N0AAA"), "the queued caller is next");
         hear(&mut station, &["W5ZZZ N0AAA -03"]);

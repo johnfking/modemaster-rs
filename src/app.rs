@@ -191,17 +191,6 @@ impl App {
             ui.checkbox(&mut draft.swr_guard, "Stop Transmitting If SWR Is Over");
             ui.add_enabled(draft.swr_guard, egui::DragValue::new(&mut draft.swr_limit).clamp_range(1.2..=10.0).speed(0.05).fixed_decimals(1));
         });
-        if !view.queue.is_empty() {
-            ui.horizontal_wrapped(|ui| {
-                ui.label("Waiting:");
-                for (call, manual) in &view.queue {
-                    let name = if *manual { RichText::new(call).strong() } else { RichText::new(call) };
-                    if ui.button(name).on_hover_text("Click To Remove").clicked() {
-                        self.station.send(Command::Unqueue(call.clone()));
-                    }
-                }
-            });
-        }
         match (&view.next_tx, view.on_air) {
             (Some(m), on_air) => {
                 let (fill, label) = if on_air { (Color32::from_rgb(160, 40, 30), "Transmitting") } else { (Color32::from_rgb(120, 90, 20), "TX Enabled") };
@@ -465,6 +454,55 @@ impl App {
         }
     }
 
+    /// Callers waiting their turn. A double click works one after the present
+    /// contact, or at once when there is none.
+    fn pileup_window(&mut self, ctx: &egui::Context) {
+        let (queue, partner) = {
+            let view = self.station.view.lock().unwrap();
+            (view.queue.clone(), view.partner.clone())
+        };
+        if queue.is_empty() {
+            return;
+        }
+        let mut commands = Vec::new();
+        egui::Window::new("Pileup Waiting Room").default_pos([720.0, 170.0]).resizable(false).show(ctx, |ui| {
+            ui.weak(match &partner {
+                Some(call) => format!("Double-Click To Work After {call}"),
+                None => "Double-Click To Work".to_string(),
+            });
+            egui::ScrollArea::vertical().max_height(220.0).show(ui, |ui| {
+                for w in &queue {
+                    ui.horizontal(|ui| {
+                        let country = w.line.tags.entity.as_deref().unwrap_or("");
+                        let text = format!("{:>3.0}  {:<22} {country}", w.line.snr, w.line.text);
+                        let mut text = RichText::new(text).monospace();
+                        if w.manual {
+                            text = text.strong().color(Color32::from_rgb(90, 240, 255));
+                        }
+                        if ui.selectable_label(w.manual, text).double_clicked() {
+                            commands.push(match partner {
+                                Some(_) => Command::Queue(w.line.clone()),
+                                None => Command::Answer(w.line.clone()),
+                            });
+                        }
+                        if w.manual {
+                            ui.label("Next");
+                        }
+                        if partner.is_some() && ui.small_button("Now").on_hover_text("Leave the present contact for this one.").clicked() {
+                            commands.push(Command::Answer(w.line.clone()));
+                        }
+                        if ui.small_button("Remove").clicked() {
+                            commands.push(Command::Unqueue(w.call.clone()));
+                        }
+                    });
+                }
+            });
+        });
+        for command in commands {
+            self.station.send(command);
+        }
+    }
+
     fn colors_window(&mut self, ctx: &egui::Context) {
         let styles = &mut self.draft.styles;
         egui::Window::new("Colors").open(&mut self.show_colors).resizable(false).show(ctx, |ui| {
@@ -602,7 +640,13 @@ impl App {
         let picked = self.selected.as_ref().and_then(|l| Some((l.clone(), seq::parse(&l.text)?.from)));
         match (&partner, &picked) {
             (Some(p), _) => ui.label(format!("Keys Go To {p}")),
-            (None, Some((_, call))) => ui.label(format!("Selected: {call}")),
+            (None, Some((_, call))) => {
+                ui.horizontal(|ui| {
+                    ui.label("Selected:");
+                    call_link(ui, call);
+                })
+                .response
+            }
             (None, None) => ui.weak("Click A Station To Select It"),
         };
         // The keys keep their size; a wider pane fits more of them to a row.
@@ -635,8 +679,15 @@ impl App {
         let view = self.station.view.lock().unwrap();
         let me = &self.config.my_call;
         match &view.partner {
-            Some(call) => ui.label(RichText::new(format!("Working {call}")).strong()),
-            None => ui.label(RichText::new("This Contact").strong()),
+            Some(call) => {
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new("Working").strong());
+                    call_link(ui, call);
+                });
+            }
+            None => {
+                ui.label(RichText::new("This Contact").strong());
+            }
         };
         let tally = ui.label(format!("Worked This Session: {}", view.session.len()));
         if !view.session.is_empty() {
@@ -659,9 +710,11 @@ impl App {
                 if other.is_some() && station != other {
                     station = other;
                     ui.separator();
-                    let call = station.as_deref().unwrap_or("");
-                    let heading = format!("{} UTC  {call}", hhmmss(line.start_ms / 1000));
-                    ui.label(RichText::new(heading).monospace().strong().background_color(Color32::from_gray(205)).color(Color32::BLACK));
+                    ui.horizontal(|ui| {
+                        let time = format!("{} UTC", hhmmss(line.start_ms / 1000));
+                        ui.label(RichText::new(time).monospace().strong().background_color(Color32::from_gray(205)).color(Color32::BLACK));
+                        call_link(ui, station.as_deref().unwrap_or(""));
+                    });
                 }
                 let db = if line.ours { " TX".to_string() } else { format!("{:>3.0}", line.snr) };
                 let text = RichText::new(format!("{}  {db}  {}", hhmmss(line.start_ms / 1000), line.text)).monospace();
@@ -886,6 +939,27 @@ fn passes_cq_only(line: &Line, me: &str, partner: Option<&str>) -> bool {
     line.text == "CQ" || line.text.starts_with("CQ ") || concerns_us(line, me, partner)
 }
 
+/// The station's page on QRZ.com. A portable call is looked up by its licensed
+/// part; a call we only have a hash of has no page.
+fn qrz_url(call: &str) -> Option<String> {
+    let base = call.trim_matches(['<', '>']).split('/').max_by_key(|p| p.len())?;
+    let real = base.len() >= 3 && base.chars().all(|c| c.is_ascii_alphanumeric()) && base.chars().any(|c| c.is_ascii_digit());
+    real.then(|| format!("https://www.qrz.com/db/{base}"))
+}
+
+/// A callsign that opens QRZ.com in the browser.
+fn call_link(ui: &mut egui::Ui, call: &str) {
+    let text = RichText::new(call).monospace().strong();
+    match qrz_url(call) {
+        Some(url) => {
+            ui.add(egui::Hyperlink::from_label_and_url(text.underline(), url).open_in_new_tab(true)).on_hover_text("Look Up On QRZ.com");
+        }
+        None => {
+            ui.label(text);
+        }
+    }
+}
+
 /// How a line looks in the contact pane, if it belongs there: ours in yellow,
 /// what is said to us in red, and whatever else the station we are calling
 /// sends, CQ or a reply to another, in grey.
@@ -988,6 +1062,14 @@ mod tests {
     }
 
     #[test]
+    fn links_a_call_to_its_licensed_part() {
+        assert_eq!(qrz_url("W9XYZ").as_deref(), Some("https://www.qrz.com/db/W9XYZ"));
+        assert_eq!(qrz_url("VP8/K1ABC/P").as_deref(), Some("https://www.qrz.com/db/K1ABC"));
+        assert_eq!(qrz_url("<...>"), None);
+        assert_eq!(qrz_url(""), None);
+    }
+
+    #[test]
     fn marks_the_rows_of_the_present_qso() {
         let line = |text: &str, ours| Line { start_ms: 0, snr: 0.0, dt: 0.0, freq: 0.0, text: text.into(), tags: Tags::default(), ours, band: None };
         let of = |text, ours| kinds_of(&line(text, ours), "K1ABC", Some("W9XYZ"));
@@ -1015,6 +1097,7 @@ impl eframe::App for App {
             self.show_filters = true;
         }
         self.popups(ctx);
+        self.pileup_window(ctx);
         self.filters_window(ctx);
         self.log_window(ctx);
         self.colors_window(ctx);
