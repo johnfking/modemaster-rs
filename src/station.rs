@@ -9,7 +9,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use eframe::egui;
-use mfsk_core::decoder::ApMode;
+use mfsk_core::decoder::{ApMode, QsoContext, QsoProgress};
 use mfsk_core::prelude::*;
 
 use crate::auto::WANT_POTA;
@@ -104,6 +104,8 @@ pub struct View {
     pub has_cty: bool,
     /// The transmit tone in use.
     pub tx_hz: f32,
+    /// The radio's filter is narrowed to the station being worked.
+    pub focused: bool,
     /// Who is being worked.
     pub partner: Option<String>,
     /// When work on the partner began: what they sent others before this is
@@ -153,6 +155,11 @@ pub enum Command {
     Send(Step, Option<Line>),
     /// Log the present or last contact as it stands.
     LogNow,
+    /// Where we are listening, Hz of audio.
+    Rx(f32),
+    /// Narrow the radio's filter to the station being worked, until the
+    /// contact ends.
+    Focus(bool),
     Halt,
 }
 
@@ -232,12 +239,23 @@ pub fn start(config: Config, ctx: egui::Context) -> Handle {
                 ctx.request_repaint();
             }
         }
+        // Never leave the radio's filter narrowed behind us.
+        station.unfocus();
     });
     Handle { input, view, waterfall, thread: Some(thread) }
 }
 
 /// Decodes on its own thread. Ends when the station drops its slot sender.
-fn decoder_thread(slots: Receiver<(Proto, Slot, String)>, results: Sender<Input>) {
+struct Job {
+    proto: Proto,
+    slot: Slot,
+    my_call: String,
+    /// Where we are listening, and for whom: the decoder tries harder there.
+    rx_hz: Option<f32>,
+    qso: Option<(String, String, QsoProgress)>,
+}
+
+fn decoder_thread(slots: Receiver<Job>, results: Sender<Input>) {
     // A weak link: results are dropped once the window has closed.
     std::thread::spawn(move || {
         // One decoder per mode for the whole session, so callsigns and a7 carry over.
@@ -249,7 +267,7 @@ fn decoder_thread(slots: Receiver<(Proto, Slot, String)>, results: Sender<Input>
         };
         let (mut ft8, mut ft4) = (new(Proto::Ft8), new(Proto::Ft4));
         let mut known = String::new();
-        for (proto, slot, my_call) in slots {
+        for Job { proto, slot, my_call, rx_hz, qso } in slots {
             // With our call the decoder can look for replies to us, and read it when hashed.
             if my_call != known {
                 for d in [&mut ft8, &mut ft4] {
@@ -260,6 +278,9 @@ fn decoder_thread(slots: Receiver<(Proto, Slot, String)>, results: Sender<Input>
             }
             let started = Instant::now();
             let decoder = if proto == Proto::Ft8 { &mut ft8 } else { &mut ft4 };
+            let params = decoder.params_mut();
+            params.rx_freq_hz = rx_hz;
+            params.qso = qso.map_or_else(QsoContext::default, |(call, grid, progress)| QsoContext::new(&call, &grid, progress));
             let period = (slot.start_ms / proto.period_ms()) as i64;
             let result = decoder.decode(&SlotInput::i16(&slot.samples).period(period));
             let mut lines: Vec<Line> = result
@@ -298,11 +319,23 @@ fn await_decode(decoded_ms: u64, now_ms: u64, proto: Proto) -> bool {
     coming && now_ms % length < proto.late_limit_ms() - DECODE_MARGIN_MS
 }
 
+/// The width of the radio's filter when focused; an FT8 signal is 50 Hz.
+const FOCUS_HZ: i32 = 300;
+/// How far the station can move before the filter follows.
+const FOCUS_SLACK_HZ: f32 = 50.0;
+
 struct Station {
     config: Config,
     view: Arc<Mutex<View>>,
     waterfall: Arc<Mutex<Waterfall>>,
-    slots: Sender<(Proto, Slot, String)>,
+    slots: Sender<Job>,
+    rx_hz: Option<f32>,
+    /// The station the operator asked to focus on.
+    focus: Option<String>,
+    /// While the filter is narrowed: what it was, and the frequency it is on.
+    narrowed: Option<((i32, i32), f32)>,
+    /// Audio before this was heard through the narrow filter.
+    deaf_until_ms: u64,
     stream: Option<cpal::Stream>,
     /// Set when the input device goes away, as when DAX is restarted.
     lost: Arc<AtomicBool>,
@@ -371,7 +404,7 @@ struct Station {
 }
 
 impl Station {
-    fn new(config: Config, view: Arc<Mutex<View>>, waterfall: Arc<Mutex<Waterfall>>, slots: Sender<(Proto, Slot, String)>) -> Self {
+    fn new(config: Config, view: Arc<Mutex<View>>, waterfall: Arc<Mutex<Waterfall>>, slots: Sender<Job>) -> Self {
         let radio = Radio::connect(&config.radio);
         let transmitter = Self::transmitter(&radio, &config);
         let cty = config.cty.as_deref().and_then(Cty::load).map(Arc::new);
@@ -394,6 +427,10 @@ impl Station {
             view,
             waterfall,
             slots,
+            rx_hz: None,
+            focus: None,
+            narrowed: None,
+            deaf_until_ms: 0,
             stream: None,
             lost: Arc::default(),
             opened: Instant::now(),
@@ -582,7 +619,7 @@ impl Station {
     }
 
     fn command(&mut self, command: Command) {
-        if !matches!(command, Command::Configure(_)) {
+        if !matches!(command, Command::Configure(_) | Command::Rx(_)) {
             self.view.lock().unwrap().error = None;
         }
         match command {
@@ -674,6 +711,8 @@ impl Station {
             Command::Tune(mhz) => self.go_to(mhz),
             Command::Send(step, line) => self.send_step(step, line),
             Command::LogNow => self.log_now(),
+            Command::Rx(hz) => self.rx_hz = Some(hz),
+            Command::Focus(on) => self.focus = self.working().filter(|_| on),
         }
     }
 
@@ -847,7 +886,69 @@ impl Station {
     }
 
     /// Note what a slot had on it, unless it was one we transmitted in.
+    fn working(&self) -> Option<String> {
+        self.qso.as_ref().filter(|q| q.step != Step::Cq).map(|q| q.partner.call.clone())
+    }
+
+    /// A period of audio, with what the decoder should look for in it.
+    fn job(&self, slot: Slot) -> Job {
+        let qso = self.qso.as_ref().filter(|q| q.step != Step::Cq).map(|q| {
+            let progress = match q.step {
+                Step::Cq => QsoProgress::Calling,
+                Step::Tx1 => QsoProgress::Replying,
+                Step::Tx2 => QsoProgress::Report,
+                Step::Tx3 => QsoProgress::RogerReport,
+                Step::Tx4 => QsoProgress::Rogers,
+                Step::Tx5 => QsoProgress::Signoff,
+            };
+            (q.partner.call.clone(), q.partner.grid.clone(), progress)
+        });
+        Job { proto: self.config.proto, slot, my_call: self.config.my_call.clone(), rx_hz: self.rx_hz, qso }
+    }
+
+    /// Narrow the radio's filter while focused, and put it back afterwards.
+    fn keep_focus(&mut self) {
+        if self.focus.is_some() && self.focus != self.working() {
+            self.focus = None;
+        }
+        // Leave the radio alone while it is transmitting.
+        if self.transmitter.on_air() {
+            return;
+        }
+        let Some(now) = self.radio.state().tx_slice().map(|s| s.filter) else { return };
+        match (self.focus.is_some(), self.rx_hz, self.narrowed) {
+            (true, Some(hz), narrowed) => {
+                // Small drifts are not worth moving the filter for.
+                if narrowed.is_some_and(|(_, on)| (on - hz).abs() < FOCUS_SLACK_HZ) {
+                    return;
+                }
+                let before = narrowed.map_or(now, |(before, _)| before);
+                // An unknown filter could not be put back.
+                if before.0 == before.1 {
+                    return;
+                }
+                let low = (hz as i32 - FOCUS_HZ / 2).max(0);
+                self.radio.filter(low, low + FOCUS_HZ);
+                self.narrowed = Some((before, hz));
+            }
+            (false, _, Some(_)) => self.unfocus(),
+            _ => {}
+        }
+    }
+
+    fn unfocus(&mut self) {
+        self.focus = None;
+        if let Some(((low, high), _)) = self.narrowed.take() {
+            self.radio.filter(low, high);
+            self.deaf_until_ms = unix_ms();
+        }
+    }
+
     fn heard_spectrum(&mut self, start_ms: u64, spectrum: Vec<f32>) {
+        // Through a narrow filter everywhere else looks clear.
+        if self.narrowed.is_some() || start_ms < self.deaf_until_ms {
+            return;
+        }
         let period = start_ms / self.config.proto.period_ms();
         if period != self.sent_period {
             self.occupied[(period % 2) as usize] = Some((Instant::now(), spectrum));
@@ -892,6 +993,7 @@ impl Station {
         self.running = true;
         self.progressed = Instant::now();
         self.auto.wake();
+        self.rx_hz = Some(line.freq);
         self.contact = Some(line.clone());
     }
 
@@ -1199,6 +1301,7 @@ impl Station {
                 let quiet = qso.quiet_after_rr73() && !parsed.iter().any(|(p, _)| answered(p));
                 if let Some(line) = heard.iter().find(|l| seq::parse(&l.text).is_some_and(|p| answered(&p))) {
                     self.contact = Some(line.clone());
+                    self.rx_hz = Some(line.freq);
                 }
                 let before = qso.step;
                 let outcome = qso.heard(&parsed, start_ms / 1000);
@@ -1270,7 +1373,7 @@ impl Station {
                 waterfall.feed(&chunk.samples);
             }
             if let Some(slot) = self.buffer.push(&chunk.samples, chunk.at) {
-                let _ = self.slots.send((self.config.proto, slot, self.config.my_call.clone()));
+                let _ = self.slots.send(self.job(slot));
             }
             changed = true;
         }
@@ -1300,6 +1403,7 @@ impl Station {
         {
             self.halt(Some(format!("Transmit stopped: {why}")));
         }
+        self.keep_focus();
         self.start_transmission();
         self.guard_swr();
         self.query_spots();
@@ -1334,6 +1438,7 @@ impl Station {
             view.partner_since = (unix_ms() / period - 1) * period;
         }
         view.partner = partner;
+        view.focused = self.focus.is_some();
         view.log_version = self.logged;
         let unlogged = |q: &Qso| q.step != Step::Cq && !q.clone().log_now().is_none();
         view.can_log = match self.qso.as_ref().filter(|q| q.step != Step::Cq) {
@@ -1720,6 +1825,30 @@ mod tests {
         assert_eq!((view.alerts[0].call.as_str(), view.alerts[0].reason.as_str()), ("W9XYZ", "Grid EM48"));
         // The later message has no grid, but it is the same station.
         assert!(view.lines.back().unwrap().tags.watched);
+    }
+
+    #[test]
+    fn focus_narrows_the_filter_and_puts_it_back() {
+        let (mut station, _played, commands) = station("focus");
+        let filters = |station: &mut Station| {
+            station.tick();
+            std::thread::sleep(Duration::from_millis(100));
+            commands.try_iter().filter(|c| c.starts_with("filt ")).collect::<Vec<_>>()
+        };
+        station.command(Command::Focus(true));
+        assert!(filters(&mut station).is_empty(), "there is nobody to focus on");
+        station.command(Command::Answer(heard(1, "CQ W9XYZ EM48")));
+        assert!(filters(&mut station).is_empty(), "off until asked for");
+        station.command(Command::Focus(true));
+        assert_eq!(filters(&mut station), ["filt 0 750 1050"]);
+        station.command(Command::Rx(920.0));
+        assert!(filters(&mut station).is_empty(), "a small drift");
+        station.command(Command::Rx(1500.0));
+        assert_eq!(filters(&mut station), ["filt 0 1350 1650"]);
+        station.command(Command::Drop);
+        assert_eq!(filters(&mut station), ["filt 0 100 2900"], "back to what it was");
+        station.command(Command::Answer(heard(1, "CQ N0AAA DM79")));
+        assert!(filters(&mut station).is_empty(), "the next contact starts wide");
     }
 
     #[test]

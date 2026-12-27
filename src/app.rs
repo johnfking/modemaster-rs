@@ -43,6 +43,8 @@ pub struct App {
     /// Where we are listening for the station of interest, and the decode that
     /// last moved it there.
     rx_hz: f32,
+    /// The last one the station was told.
+    rx_sent: f32,
     rx_from: Option<(String, u64)>,
     toast: Option<(Instant, bool, String)>,
 }
@@ -67,6 +69,7 @@ impl App {
             scrolled_to: None,
             seen_log: 0,
             rx_hz: 1500.0,
+            rx_sent: 1500.0,
             rx_from: None,
             toast: None,
         }
@@ -585,6 +588,10 @@ impl App {
         if let Some(at) = response.interact_pointer_pos().filter(|_| response.secondary_clicked()) {
             self.rx_hz = ((at.x - area.left()) / area.width() * MAX_HZ).round().clamp(0.0, MAX_HZ);
         }
+        if self.rx_sent != self.rx_hz {
+            self.rx_sent = self.rx_hz;
+            self.station.send(Command::Rx(self.rx_hz));
+        }
         if let Some(at) = response.interact_pointer_pos().filter(|_| response.clicked()) {
             self.draft.tx_hz = ((at.x - area.left()) / area.width() * MAX_HZ).round().clamp(200.0, 3000.0);
             // A spot picked by hand stays put.
@@ -704,6 +711,10 @@ impl App {
                     call_link(ui, call);
                     if ui.small_button("Skip").on_hover_text("Take the next, and keep this one in the waiting room.").clicked() {
                         self.station.send(Command::Skip);
+                    }
+                    let hint = "Narrow the radio's receive filter to 300 Hz around the RX line, until this contact ends. Others will not be heard.";
+                    if ui.selectable_label(view.focused, "Focus").on_hover_text(hint).clicked() {
+                        self.station.send(Command::Focus(!view.focused));
                     }
                 });
             }

@@ -126,6 +126,8 @@ enum Request {
     Key(bool),
     /// Move the transmit slice to this frequency in MHz.
     Tune(f64),
+    /// Set the transmit slice's receive filter, Hz from the dial.
+    Filter(i32, i32),
     Close,
 }
 
@@ -169,6 +171,11 @@ impl Radio {
     /// Retune the transmit slice. Ignored while we have the radio keyed.
     pub fn tune(&self, mhz: f64) {
         let _ = self.keys.send(Request::Tune(mhz));
+    }
+
+    /// Change what the transmit slice receives. Power and mode are untouched.
+    pub fn filter(&self, low: i32, high: i32) {
+        let _ = self.keys.send(Request::Filter(low, high));
     }
 
     pub fn keyer(&self) -> Keyer {
@@ -267,15 +274,25 @@ fn run(address: &str, keys: &mpsc::Receiver<Request>, state: &Mutex<State>, keye
                         subscribed = None;
                     }
                 }
+                Ok(Request::Filter(low, high)) => {
+                    let mut s = state.lock().unwrap();
+                    if let Some((index, slice)) = s.slices.iter_mut().find(|(_, s)| s.tx) {
+                        watched.insert(send(&format!("filt {index} {low} {high}"))?, "filter");
+                        // Shown at once, so that it is not mistaken for the old one.
+                        slice.filter = (low, high);
+                        subscribed = None;
+                    }
+                }
                 Err(TryRecvError::Empty) => break,
                 Ok(Request::Close) | Err(TryRecvError::Disconnected) => {
                     if *keyed {
                         watched.insert(send("xmit 0")?, "unkey");
                     }
                     // Closing with status lines still unread resets the connection, and the
-                    // radio can then lose the unkey. Read until it has answered.
+                    // radio can then lose the unkey, or a filter being put back. Read
+                    // until it has answered.
                     let limit = Instant::now() + Duration::from_secs(1);
-                    while watched.values().any(|w| *w == "unkey") && Instant::now() < limit {
+                    while watched.values().any(|w| matches!(*w, "unkey" | "filter")) && Instant::now() < limit {
                         line.clear();
                         match reader.read_until(b'\n', &mut line) {
                             Ok(0) => break,
@@ -363,6 +380,7 @@ pub mod tests {
             s.write_all(b"V1.4.0.0\nH1\n").unwrap();
             let mut mhz = "14.074000".to_string();
             let keyed = Arc::new(AtomicBool::new(false));
+            let mut filter = "filter_lo=100 filter_hi=2900".to_string();
             for line in BufReader::new(s.try_clone().unwrap()).lines().map_while(std::io::Result::ok) {
                 let (seq, body) = line.split_once('|').unwrap();
                 let reply = if body == "meter list" { "meter 8.num=1#8.nam=FWDPWR#10.num=3#10.nam=SWR#" } else { "" };
@@ -392,8 +410,11 @@ pub mod tests {
                 if let Some(f) = body.strip_prefix("slice tune 0 ") {
                     mhz = f.to_string();
                 }
+                if let Some((low, high)) = body.strip_prefix("filt 0 ").and_then(|f| f.split_once(' ')) {
+                    filter = format!("filter_lo={low} filter_hi={high}");
+                }
                 if body == "sub slice all" {
-                    let _ = s.write_all(format!("S1|slice 0 in_use=1 RF_frequency={mhz} mode={mode} tx=1\n").as_bytes());
+                    let _ = s.write_all(format!("S1|slice 0 in_use=1 RF_frequency={mhz} mode={mode} tx=1 {filter}\n").as_bytes());
                 }
                 if tx.send(body.to_string()).is_err() {
                     break;

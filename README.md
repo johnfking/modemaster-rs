@@ -23,7 +23,9 @@ answered by Auto Call. Anyone calling you always
 shows.
 
 **Keep your eyes on the contact.** A separate pane follows the exchange in hand,
-marks it when it is logged, and links each callsign to QRZ.com.
+marks it when it is logged, and links each callsign to QRZ.com. For a weak
+station among strong ones, **Focus** narrows the radio's filter to it until the
+contact ends.
 
 **Let it help.** Auto CQ and Auto Call, with stations that have heard you first
 if you wish. A per-contact watchdog moves on from stations that stop answering.
