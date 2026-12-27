@@ -710,9 +710,15 @@ impl Station {
         if period != self.sent_period {
             self.occupied[(period % 2) as usize] = Some((Instant::now(), spectrum));
         }
+        // Keep the spot clear as the band changes, but never move a signal that
+        // is already going out.
+        let sending = self.transmitter.on_air() || unix_ms() / self.config.proto.period_ms() == self.sent_period;
+        if !sending {
+            self.pick_tx_spot();
+        }
     }
 
-    /// Before starting something, move to a quiet tone if asked to.
+    /// Move to a quiet tone if asked to and the present one is busy.
     fn pick_tx_spot(&mut self) {
         if !self.config.auto_tx {
             return;
@@ -1339,6 +1345,25 @@ mod tests {
         station.command(Command::CallCq);
         assert_eq!(station.qso.as_ref().unwrap().message(), "CQ POTA K1ABC FN42");
         assert!(station.tx_hz + 50.0 < 1480.0 || station.tx_hz > 1580.0, "{}", station.tx_hz);
+    }
+
+    #[test]
+    fn the_clear_spot_follows_each_period_heard() {
+        let (mut station, _played, _commands) = station("follow");
+        station.config.auto_tx = true;
+        let busy_at = |hz: f32| {
+            let mut spectrum = vec![1.0; spot::BINS];
+            for bin in spot::bin(hz - 20.0)..spot::bin(hz + 80.0) {
+                spectrum[bin] = 100.0;
+            }
+            spectrum
+        };
+        station.heard_spectrum(7_500, busy_at(1500.0));
+        let first = station.tx_hz;
+        assert_ne!(first, 1500.0);
+        // The other station arrives where we went; we move again.
+        station.heard_spectrum(7_500, busy_at(first));
+        assert!((station.tx_hz - first).abs() > 50.0, "{}", station.tx_hz);
     }
 
     #[test]
