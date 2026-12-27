@@ -193,10 +193,10 @@ impl App {
         });
         match (&view.next_tx, view.on_air) {
             (Some(m), on_air) => {
-                let (fill, label) = if on_air { (Color32::from_rgb(160, 40, 30), "Transmitting") } else { (Color32::from_rgb(120, 90, 20), "TX Enabled") };
+                let (fill, label) = if on_air { (Color32::from_rgb(160, 40, 30), "Transmitting:") } else { (Color32::from_rgb(30, 110, 50), "Receiving.  Awaiting Message.  TX Enabled:") };
                 egui::Frame::none().fill(fill).inner_margin(4.0).show(ui, |ui| {
                     ui.set_width(ui.available_width());
-                    ui.label(RichText::new(format!("{label}:  {m}")).strong().color(Color32::WHITE));
+                    ui.label(RichText::new(format!("{label}  {m}")).strong().color(Color32::WHITE));
                 });
             }
             (None, true) => {
@@ -468,8 +468,11 @@ impl App {
             if let Some(call) = &partner {
                 ui.horizontal(|ui| {
                     ui.label(RichText::new(format!("Working {call}")).strong());
-                    if ui.small_button("Skip").on_hover_text("Give up and take the next.").clicked() {
+                    if ui.small_button("Skip").on_hover_text("Take the next, and keep this one for later.").clicked() {
                         commands.push(Command::Skip);
+                    }
+                    if ui.small_button("Remove").on_hover_text("Take the next, and drop this one.").clicked() {
+                        commands.push(Command::Drop);
                     }
                 });
             }
@@ -487,10 +490,16 @@ impl App {
                         let label = ui.selectable_label(false, text).interact(Sense::click_and_drag());
                         label.dnd_set_drag_payload(w.call.clone());
                         if label.double_clicked() {
-                            commands.push(if busy { Command::Queue(w.line.clone()) } else { Command::Answer(w.line.clone()) });
+                            commands.push(if partner.is_some() { Command::Queue(w.line.clone()) } else { Command::Answer(w.line.clone()) });
                         }
-                        if ui.small_button("Skip").on_hover_text("Take out of the line.").clicked() {
+                        if ui.small_button("Skip").on_hover_text("Send to the back of the line.").clicked() {
+                            commands.push(Command::Later(w.call.clone()));
+                        }
+                        if ui.small_button("Remove").on_hover_text("Take out of the waiting room.").clicked() {
                             commands.push(Command::Unqueue(w.call.clone()));
+                        }
+                        if w.skipped {
+                            ui.weak("Skipped");
                         }
                     });
                     // Dropping on a row takes its place.
@@ -693,7 +702,7 @@ impl App {
                 ui.horizontal(|ui| {
                     ui.label(RichText::new("Working").strong());
                     call_link(ui, call);
-                    if ui.small_button("Skip").on_hover_text("Give up on this station and take the next.").clicked() {
+                    if ui.small_button("Skip").on_hover_text("Take the next, and keep this one in the waiting room.").clicked() {
                         self.station.send(Command::Skip);
                     }
                 });

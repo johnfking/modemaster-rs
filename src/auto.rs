@@ -182,6 +182,10 @@ pub struct Waiting<L> {
     pub line: L,
     /// Put there by the operator, so worked even with automation off.
     pub manual: bool,
+    /// Sent to the back of the line: stays until worked or removed.
+    pub skipped: bool,
+    /// Just skipped, so not called again before someone else has had a turn.
+    pub resting: bool,
     heard: u64,
 }
 
@@ -214,14 +218,33 @@ impl<L: Clone> Auto<L> {
                 w.line = line;
                 w.heard = now;
             }
-            None => self.queue.push(Waiting { call: call.into(), line, manual: false, heard: now }),
+            None => self.queue.push(Waiting { call: call.into(), line, manual: false, skipped: false, resting: false, heard: now }),
         }
         if manual && let Some(at) = self.queue.iter().position(|w| w.call == call) {
             let mut w = self.queue.remove(at);
             w.manual = true;
+            w.resting = false;
             let front = self.queue.iter().take_while(|w| w.manual).count();
             self.queue.insert(front, w);
         }
+    }
+
+    /// Send a station to the back of the line, to be worked later.
+    pub fn later(&mut self, call: &str) {
+        if let Some(at) = self.queue.iter().position(|w| w.call == call) {
+            let mut w = self.queue.remove(at);
+            (w.manual, w.skipped, w.resting) = (false, true, true);
+            self.queue.push(w);
+        }
+    }
+
+    /// Someone else is being worked, so those skipped may be called again.
+    pub fn wake(&mut self) {
+        self.queue.iter_mut().for_each(|w| w.resting = false);
+    }
+
+    pub fn resting(&self, call: &str) -> bool {
+        self.queue.iter().any(|w| w.call == call && w.resting)
     }
 
     /// Move one station to where another is.
@@ -238,7 +261,7 @@ impl<L: Clone> Auto<L> {
     }
 
     pub fn expire(&mut self, now: u64) {
-        self.queue.retain(|w| w.manual || now.saturating_sub(w.heard) < QUEUE_MS);
+        self.queue.retain(|w| w.manual || w.skipped || now.saturating_sub(w.heard) < QUEUE_MS);
     }
 
     /// The first in line that may be worked now: the operator's picks always,
@@ -246,7 +269,7 @@ impl<L: Clone> Auto<L> {
     pub fn next(&mut self, now: u64, running: bool) -> Option<Waiting<L>> {
         self.expire(now);
         let all = running || self.on();
-        let at = self.queue.iter().position(|w| w.manual || (all && !self.skipped(&w.call, now)))?;
+        let at = self.queue.iter().position(|w| w.manual || (all && !w.resting && !self.skipped(&w.call, now)))?;
         Some(self.queue.remove(at))
     }
 
@@ -333,5 +356,15 @@ mod tests {
         assert!(a.next(5, true).is_none());
         a.wait("OLD", 0, false, 0);
         assert!(a.next(QUEUE_MS + 1, true).is_none());
+
+        a.queue.clear();
+        a.wait("A", 0, false, 0);
+        a.wait("B", 0, false, 0);
+        a.later("A");
+        assert_eq!(order(&a), ["B", "A"]);
+        assert_eq!(a.next(1, true).unwrap().call, "B");
+        assert!(a.next(1, true).is_none(), "not straight back to the one skipped");
+        a.wake();
+        assert_eq!(a.next(QUEUE_MS * 2, true).unwrap().call, "A", "and it does not expire");
     }
 }

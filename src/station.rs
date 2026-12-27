@@ -123,10 +123,15 @@ pub enum Command {
     Answer(Line),
     /// Work this station after the current one.
     Queue(Line),
+    /// Take a waiting station out of the room.
     Unqueue(String),
+    /// Send a waiting station to the back of the line.
+    Later(String),
+    /// Take the station being worked out altogether and move on.
+    Drop,
     /// Move a waiting station to another's place in the line.
     Reorder(String, String),
-    /// Give up on the station being worked and take the next.
+    /// Move on from the station being worked, keeping it in the room.
     Skip,
     /// Turn Auto CQ and Auto Call on or off.
     Auto { cq: bool, call: bool },
@@ -330,6 +335,8 @@ struct Station {
     sent_period: u64,
     /// When the present contact last moved on: the watchdog runs from here.
     progressed: Instant,
+    /// The decode the present contact last moved from, to pick it up again.
+    contact: Option<Line>,
 }
 
 impl Station {
@@ -391,6 +398,7 @@ impl Station {
             parity: 0,
             sent_period: 0,
             progressed: Instant::now(),
+            contact: None,
         };
         station.open_input();
         station.open_udp();
@@ -566,7 +574,11 @@ impl Station {
             }
             Command::Unqueue(call) => self.auto.give_up(&call, unix_ms()),
             Command::Reorder(call, target) => self.auto.move_to(&call, &target),
+            Command::Later(call) => self.auto.later(&call),
             Command::Skip => self.skip(),
+            Command::Drop => {
+                self.give_up_current();
+            }
             Command::Auto { cq, call } => {
                 if (cq && !self.auto.cq) || (call && !self.auto.call) {
                     if let Some(why) = self.not_ready() {
@@ -698,16 +710,40 @@ impl Station {
         self.tune_to = Some((band, mhz));
     }
 
-    /// Leave the station being worked, even mid-transmission, for the next.
+    /// Leave the station being worked, even mid-transmission, for the next,
+    /// and keep it in the room for later.
     fn skip(&mut self) {
-        let Some(call) = self.qso.as_ref().filter(|q| q.step != Step::Cq).map(|q| q.partner.call.clone()) else { return };
+        let working = self.qso.as_ref().filter(|q| q.step != Step::Cq).map(|q| q.partner.call.clone());
+        let Some(call) = working else { return };
+        // What they last sent says where to pick the contact up again.
+        let theirs = |l: &Line| !l.ours && seq::parse(&l.text).is_some_and(|p| p.from == call);
+        let line = self.contact.take().filter(&theirs).or_else(|| self.view.lock().unwrap().lines.iter().rev().find(|l| theirs(l)).cloned());
+        self.leave();
+        self.next_target(&[]);
+        // Added after the next one is chosen, so that it cannot be chosen again.
+        if let Some(line) = line {
+            self.auto.wait(&call, line, false, unix_ms());
+            self.auto.later(&call);
+        }
+        self.view.lock().unwrap().status = format!("Skipped {call}; still in the waiting room");
+    }
+
+    /// Stop working the present station for good: it never answered, or the
+    /// operator removed it.
+    fn give_up_current(&mut self) {
+        let working = self.qso.as_ref().filter(|q| q.step != Step::Cq).map(|q| q.partner.call.clone());
+        let Some(call) = working else { return };
         self.auto.give_up(&call, unix_ms());
+        self.leave();
+        self.view.lock().unwrap().status = format!("Gave up on {call}");
+        self.next_target(&[]);
+    }
+
+    fn leave(&mut self) {
         self.end_qso();
         if self.transmitter.on_air() {
             self.transmitter.halt();
         }
-        self.view.lock().unwrap().status = format!("Skipped {call}");
-        self.next_target(&[]);
     }
 
     fn start_cq(&mut self) {
@@ -764,6 +800,8 @@ impl Station {
         self.qso = Some(qso);
         self.running = true;
         self.progressed = Instant::now();
+        self.auto.wake();
+        self.contact = Some(line.clone());
     }
 
     /// When idle or only calling CQ, choose what to do next. `lines` are the latest decodes.
@@ -809,7 +847,7 @@ impl Station {
     /// Move to the next chosen band once the dwell is over.
     fn hop(&mut self) {
         let dwell = Duration::from_secs(u64::from(self.config.hop_min.max(1)) * 60);
-        let waiting = self.auto.has_manual() || (self.running && !self.auto.queue.is_empty());
+        let waiting = self.auto.has_manual() || (self.running && self.auto.queue.iter().any(|w| !w.resting));
         if self.hop_since.is_none_or(|t| t.elapsed() < dwell) || self.transmitter.on_air() || waiting {
             return;
         }
@@ -1054,7 +1092,7 @@ impl Station {
                 let auto = &self.auto;
                 let best = callers
                     .iter()
-                    .filter(|_| !auto.has_manual())
+                    .filter(|l| !auto.has_manual() && !seq::parse(&l.text).is_some_and(|p| auto.resting(&p.from)))
                     .max_by_key(|l| l.tags.rank(l.snr.round() as i32));
                 if let Some(line) = best {
                     self.answer(line);
@@ -1062,6 +1100,9 @@ impl Station {
             } else {
                 let answered = |p: &Parsed| p.from == qso.partner.call && p.to.as_deref() == Some(qso.my_call.as_str());
                 let quiet = qso.quiet_after_rr73() && !parsed.iter().any(|(p, _)| answered(p));
+                if let Some(line) = heard.iter().find(|l| seq::parse(&l.text).is_some_and(|p| answered(&p))) {
+                    self.contact = Some(line.clone());
+                }
                 let before = qso.step;
                 let outcome = qso.heard(&parsed, start_ms / 1000);
                 if qso.step != before {
@@ -1154,7 +1195,7 @@ impl Station {
         let grace = Duration::from_millis(2 * self.config.proto.period_ms());
         let working = self.qso.as_ref().is_some_and(|q| q.step != Step::Cq);
         if working && self.progressed.elapsed() > watchdog + grace {
-            self.skip();
+            self.give_up_current();
         }
         if (self.qso.is_some() || self.auto.on())
             && let Some(why) = self.radio.state().refuse_tx()
@@ -1391,13 +1432,18 @@ mod tests {
         station.command(Command::Answer(heard(1, "CQ W9XYZ EM48")));
         hear(&mut station, &["K1ABC W1AAA FN31", "K1ABC W2BBB FN20", "K1ABC W3CCC FM19"]);
         station.command(Command::Reorder("W3CCC".into(), "W2BBB".into()));
+        let room = |station: &Station| station.auto.queue.iter().map(|w| w.call.clone()).collect::<Vec<_>>();
         station.command(Command::Skip);
         assert_eq!(partner(&station).as_deref(), Some("W1AAA"), "first come, first worked");
-        station.command(Command::Skip);
-        assert_eq!(partner(&station).as_deref(), Some("W3CCC"), "as rearranged");
-        station.command(Command::Unqueue("W2BBB".into()));
-        station.command(Command::Skip);
-        assert!(station.qso.is_none() && !station.running);
+        assert_eq!(room(&station), ["W3CCC", "W2BBB", "W9XYZ"], "the skipped one waits at the back");
+        station.command(Command::Later("W3CCC".into()));
+        station.command(Command::Drop);
+        assert_eq!(partner(&station).as_deref(), Some("W2BBB"));
+        assert_eq!(room(&station), ["W9XYZ", "W3CCC"], "removed, not requeued");
+        station.command(Command::Unqueue("W3CCC".into()));
+        station.command(Command::Unqueue("W9XYZ".into()));
+        station.command(Command::Drop);
+        assert!(station.qso.is_none() && room(&station).is_empty() && !station.running);
     }
 
     #[test]
